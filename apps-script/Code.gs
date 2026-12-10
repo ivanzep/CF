@@ -4,7 +4,7 @@
  * Bind this script to a Google Sheet (Extensions > Apps Script), deploy it
  * as a web app (Deploy > New deployment > Web app, access: Anyone), and
  * use the resulting /exec URL as the API endpoint for the static frontend
- * in docs/apps-script-v0.5.html (hosted separately, e.g. on GitHub Pages). All
+ * in docs/apps-script-v0.6.html (hosted separately, e.g. on GitHub Pages). All
  * data lives in tabs on the bound spreadsheet.
  *
  * Apps Script web app responses don't carry CORS headers, so a visiting
@@ -49,6 +49,7 @@ var TAB_SCHEMA = {
   BudgetPayments: ["id", "budgetItemId", "date", "amount", "note"],
   BudgetItemActuals: ["id", "budgetItemId", "date", "amount", "note"],
   CellColors: ["lineItemId", "month", "color"],
+  Transactions: ["id", "date", "amount", "description", "budgetItemId", "lineItemId"],
 };
 
 // 1-indexed column numbers that hold dates, per tab. Formatted as plain
@@ -66,6 +67,7 @@ var DATE_COLUMNS = {
   BudgetPayments: [3],
   BudgetItemActuals: [3],
   CellColors: [2],
+  Transactions: [2],
 };
 
 function doGet(e) {
@@ -334,6 +336,10 @@ function getProject() {
     cashflowCellColors: readTab_("CellColors").map(function (row) {
       return { lineItemId: str_(row[0]), month: str_(row[1]), color: str_(row[2]) };
     }),
+    transactions: readTab_("Transactions").map(function (row) {
+      return { id: str_(row[0]), date: str_(row[1]), amount: num_(row[2]), description: str_(row[3]),
+        budgetItemId: strOrNull_(row[4]), lineItemId: strOrNull_(row[5]) };
+    }),
   };
 }
 
@@ -380,6 +386,12 @@ function saveProject(project) {
     return acc.concat((bi.actuals || []).map(function (a) { return [a.id, bi.id, a.date, a.amount, a.note || ""]; }));
   }, []));
   writeTab_("CellColors", (project.cashflowCellColors || []).map(function (c) { return [c.lineItemId, c.month, c.color]; }));
+  // Pages older than v0.6 don't know about transactions; skip the tab rather than wipe it.
+  if (Array.isArray(project.transactions)) {
+    writeTab_("Transactions", project.transactions.map(function (t) {
+      return [t.id, t.date, t.amount, t.description || "", t.budgetItemId || "", t.lineItemId || ""];
+    }));
+  }
 
   return true;
 }
@@ -434,6 +446,7 @@ function loadExampleData() {
   project.budgetSections = [];
   project.budgetItems = [];
   project.cashflowCellColors = [];
+  project.transactions = [];
 
   saveProject(project);
   return project;
