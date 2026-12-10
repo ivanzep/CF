@@ -202,6 +202,14 @@
   .actuals-editor { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px dashed var(--border-strong); }
   .actuals-editor__title { font-size: 12px; font-weight: 600; color: var(--actual); }
   .actuals-editor__hint { font-weight: 400; color: var(--text-muted); }
+  .actuals-editor__txn-date { font-variant-numeric: tabular-nums; padding-left: 9px !important; }
+  /* YYYY/MM/DD date field: text box + calendar button over a hidden native picker. */
+  .slash-date { position: relative; display: inline-flex; align-items: center; gap: 2px; }
+  .slash-date .slash-date__text { width: 108px; font-variant-numeric: tabular-nums; }
+  .slash-date .slash-date__text--invalid { border-color: var(--danger); color: var(--danger); }
+  .slash-date__pick { background: none; border: none; padding: 2px; cursor: pointer; color: var(--text-muted); display: inline-flex; }
+  .slash-date__pick:hover { color: var(--accent); }
+  .slash-date .slash-date__native { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; border: 0; padding: 0; }
   .actuals-editor__total { font-size: 12px; color: var(--text-secondary); }
   .actuals-editor__txn td { color: var(--text-secondary); }
 
@@ -1192,6 +1200,49 @@
     var p = iso.split("-").map(Number);
     return new Date(Date.UTC(p[0], p[1] - 1, p[2])).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
   }
+  // Slash-format dates (YYYY/MM/DD) for display and entry; stored dates stay ISO (YYYY-MM-DD).
+  function fmtDateSlash(iso) { return iso ? String(iso).slice(0, 10).replace(/-/g, "/") : ""; }
+  function parseSlashDate(str) {
+    var m = String(str || "").trim().match(/^(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})$/);
+    if (!m) return null;
+    var y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    var dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+    return y + "-" + String(mo).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+  }
+  var CAL_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">' +
+    '<rect x="2" y="3" width="12" height="11" rx="1.5"/><path d="M2 6.5h12M5 1.5v3M11 1.5v3"/></svg>';
+  // A native <input type="date"> always displays in the browser's locale format and can't be
+  // told otherwise, so a YYYY/MM/DD field is a text box plus a hidden native picker that the
+  // calendar button opens. `attrs` (the data-* hooks) go on the text box; read it back with
+  // dateFieldValue(), which returns ISO or null when the text isn't a valid date.
+  function slashDateHtml(iso, attrs, textClass) {
+    return '<span class="slash-date"><input type="text" class="slash-date__text' + (textClass ? " " + textClass : "") + '" value="' + esc(fmtDateSlash(iso)) +
+      '" placeholder="YYYY/MM/DD" maxlength="10" autocomplete="off" ' + attrs + " />" +
+      '<button type="button" class="slash-date__pick" tabindex="-1" title="Pick a date" aria-label="Pick a date">' + CAL_ICON_SVG + "</button>" +
+      '<input type="date" class="slash-date__native" tabindex="-1" aria-hidden="true" /></span>';
+  }
+  function dateFieldValue(el) { return el.type === "date" ? (el.value || null) : parseSlashDate(el.value); }
+  function wireSlashDates(root) {
+    root.querySelectorAll(".slash-date").forEach(function (wrap) {
+      var text = wrap.querySelector(".slash-date__text"), native = wrap.querySelector(".slash-date__native");
+      wrap.querySelector(".slash-date__pick").addEventListener("click", function () {
+        native.value = parseSlashDate(text.value) || "";
+        try { native.showPicker(); } catch (e) { native.focus(); native.click(); }
+      });
+      native.addEventListener("change", function () {
+        if (!native.value) return;
+        text.value = fmtDateSlash(native.value);
+        text.classList.remove("slash-date__text--invalid");
+        text.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      text.addEventListener("change", function () {
+        var iso = parseSlashDate(text.value);
+        text.classList.toggle("slash-date__text--invalid", !!text.value.trim() && !iso);
+        if (iso) text.value = fmtDateSlash(iso);
+      });
+    });
+  }
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
@@ -1245,13 +1296,17 @@
         '<button type="button" class="payment-add__toggle-btn' + (mode === "specific" ? " payment-add__toggle-btn--active" : "") + '" data-addmode-btn="' + fullKey + '" data-addmode-value="specific">Specific date</button>' +
         '<button type="button" class="payment-add__toggle-btn' + (mode === "spread" ? " payment-add__toggle-btn--active" : "") + '" data-addmode-btn="' + fullKey + '" data-addmode-value="spread">Spread evenly</button>' +
       "</div><div class=\"payment-add__fields\">";
+    // Actuals use the YYYY/MM/DD date field; the planned-payment tables keep the native one.
+    function dateField(attr) {
+      return kind === "actual" ? slashDateHtml("", attr + '="' + fullKey + '"') : '<input type="date" ' + attr + '="' + fullKey + '" />';
+    }
     if (mode === "spread") {
-      html += '<label>Start<input type="date" data-addnew-start="' + fullKey + '" /></label>' +
-        '<label>End<input type="date" data-addnew-end="' + fullKey + '" /></label>' +
+      html += "<label>Start" + dateField("data-addnew-start") + "</label>" +
+        "<label>End" + dateField("data-addnew-end") + "</label>" +
         '<label>Total<input type="number" placeholder="0.00" data-addnew-total="' + fullKey + '" /></label>' +
         '<label>Note<input type="text" placeholder="optional" data-addnew-spreadnote="' + fullKey + '" /></label>';
     } else {
-      html += '<label>Date<input type="date" data-addnew-date="' + fullKey + '" /></label>' +
+      html += "<label>Date" + dateField("data-addnew-date") + "</label>" +
         '<label>Amount<input type="number" placeholder="0.00" data-addnew-amount="' + fullKey + '" /></label>' +
         '<label>Note<input type="text" placeholder="optional" data-addnew-note="' + fullKey + '" /></label>';
     }
@@ -4575,6 +4630,7 @@
     wireLineItemEvents(el);
     wireActualsEvents(el);
     wirePaymentAddEvents(el);
+    wireSlashDates(el);
   }
 
   // Payments are entered independently of totalBudget, so the two can drift apart
@@ -4640,15 +4696,23 @@
     var html = '<div class="actuals-editor">' +
       '<div class="actuals-editor__title">Actuals <span class="actuals-editor__hint">money actually spent — tracked separately from the budget above</span></div>' +
       '<table class="mini-table"><thead><tr><th>Date</th><th>Amount</th><th>Note</th><th></th></tr></thead><tbody>';
-    sorted.forEach(function (a) {
-      html += '<tr><td><input type="date" class="editable-text" value="' + esc(a.date) + '" data-edit-actual-date="' + key + "|" + a.id + '" /></td>' +
-        '<td><input type="number" class="editable-number" value="' + a.amount + '" data-edit-actual-amount="' + key + "|" + a.id + '" /></td>' +
-        '<td><input type="text" class="editable-text" placeholder="note (optional)" value="' + esc(a.note || "") + '" data-edit-actual-note="' + key + "|" + a.id + '" /></td>' +
-        '<td><button class="link-button" data-remove-actual="' + key + "|" + a.id + '">remove</button></td></tr>';
-    });
-    txns.forEach(function (t) {
-      html += '<tr class="actuals-editor__txn"><td>' + fmtDate(t.date) + "</td><td>" + fmtMoney(Number(t.amount) || 0, true) + "</td>" +
-        "<td>" + esc(t.description || "") + '</td><td><button class="link-button" data-goto-transactions="1">transaction ↗</button></td></tr>';
+    // Manual entries and assigned transactions in one date-ordered list (stable sort, so a
+    // manual entry sits ahead of a transaction on the same day).
+    var entries = sorted.map(function (a) { return { date: a.date, a: a }; })
+      .concat(txns.map(function (t) { return { date: t.date, t: t }; }))
+      .sort(function (x, y) { return x.date.slice(0, 10).localeCompare(y.date.slice(0, 10)); });
+    entries.forEach(function (e) {
+      if (e.a) {
+        var a = e.a;
+        html += "<tr><td>" + slashDateHtml(a.date, 'data-edit-actual-date="' + key + "|" + a.id + '"', "editable-text") + "</td>" +
+          '<td><input type="number" class="editable-number" value="' + a.amount + '" data-edit-actual-amount="' + key + "|" + a.id + '" /></td>' +
+          '<td><input type="text" class="editable-text" placeholder="note (optional)" value="' + esc(a.note || "") + '" data-edit-actual-note="' + key + "|" + a.id + '" /></td>' +
+          '<td><button class="link-button" data-remove-actual="' + key + "|" + a.id + '">remove</button></td></tr>';
+      } else {
+        var t = e.t;
+        html += '<tr class="actuals-editor__txn"><td class="actuals-editor__txn-date">' + fmtDateSlash(t.date) + "</td><td>" + fmtMoney(Number(t.amount) || 0, true) + "</td>" +
+          "<td>" + esc(t.description || "") + '</td><td><button class="link-button" data-goto-transactions="1">transaction ↗</button></td></tr>';
+      }
     });
     html += '</tbody></table>';
     html += paymentAddHtml("actual", key, "act");
@@ -4683,7 +4747,12 @@
     root.querySelectorAll("[data-edit-actual-date]").forEach(function (input) {
       input.addEventListener("change", function () {
         var a = findActual(input.getAttribute("data-edit-actual-date").split("|"));
-        if (a && input.value) { a.date = input.value; render(); persist(); }
+        if (!a) return;
+        var iso = dateFieldValue(input);
+        if (!iso) { showToast("Enter dates as YYYY/MM/DD"); return; }
+        a.date = iso;
+        render();
+        persist();
       });
     });
     root.querySelectorAll("[data-edit-actual-amount]").forEach(function (input) {
@@ -4730,14 +4799,18 @@
           var endInput = root.querySelector('[data-addnew-end="' + fullKey + '"]');
           var totalInput = root.querySelector('[data-addnew-total="' + fullKey + '"]');
           var spreadNoteInput = root.querySelector('[data-addnew-spreadnote="' + fullKey + '"]');
-          if (!startInput.value || !endInput.value || !totalInput.value) return;
-          pushEvenSpreadEntries(target, idPrefix, startInput.value, endInput.value, Number(totalInput.value) || 0, { note: spreadNoteInput.value || null });
+          var start = dateFieldValue(startInput), end = dateFieldValue(endInput);
+          if ((startInput.value && !start) || (endInput.value && !end)) { showToast("Enter dates as YYYY/MM/DD"); return; }
+          if (!start || !end || !totalInput.value) return;
+          pushEvenSpreadEntries(target, idPrefix, start, end, Number(totalInput.value) || 0, { note: spreadNoteInput.value || null });
         } else {
           var dateInput = root.querySelector('[data-addnew-date="' + fullKey + '"]');
           var amountInput = root.querySelector('[data-addnew-amount="' + fullKey + '"]');
           var noteInput = root.querySelector('[data-addnew-note="' + fullKey + '"]');
-          if (!dateInput.value || !amountInput.value) return;
-          target.push({ id: genId(idPrefix), date: dateInput.value, amount: Number(amountInput.value), note: noteInput.value || null });
+          var date = dateFieldValue(dateInput);
+          if (dateInput.value && !date) { showToast("Enter dates as YYYY/MM/DD"); return; }
+          if (!date || !amountInput.value) return;
+          target.push({ id: genId(idPrefix), date: date, amount: Number(amountInput.value), note: noteInput.value || null });
         }
         render();
         persist();
@@ -4932,6 +5005,7 @@
     wireBudgetEvents(el);
     wireActualsEvents(el);
     wirePaymentAddEvents(el);
+    wireSlashDates(el);
   }
 
   function budgetItemRowHtml(bi) {
