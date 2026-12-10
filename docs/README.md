@@ -21,7 +21,7 @@ kept for reference; they stay as they were and don't get new features.
 
 | Version | Adds |
 |---|---|
-| v0.6 | Transactions tab: add or CSV-import dated expenses, assign each to a budget line and/or cash flow line; they roll up by month as actuals everywhere |
+| v0.6 | Transactions tab: add or CSV-import dated expenses, assign each to a budget line and/or cash flow line; they roll up by month as actuals everywhere. **Export Excel** (☰ menu): a working .xlsx of every tab, built from formulas over the raw rows so it can keep being edited |
 | v0.5 | Actuals tracking: dated actual-spend ledger on line items/budget items, Cashflow/Timeline "show actuals" comparison, draws projected-vs-actual; flat white theme (no tan) |
 | v0.4 | Reworked print preview: grouped settings, reorderable sections, auto-fit zoom |
 | v0.3 | Timeline tab — the cashflow grid as a pill heatmap, with size/color-scale controls |

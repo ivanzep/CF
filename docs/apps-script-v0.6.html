@@ -823,6 +823,7 @@
           <button class="link-button" id="exportCsvBtn" type="button">Export CSV</button>
           <div class="export-csv__panel" id="exportCsvPanel" style="display:none;"></div>
         </div>
+        <button class="link-button" id="exportExcelBtn" type="button" title="A working .xlsx with every tab, built from formulas so it can keep being edited">Export Excel</button>
         <div class="theme-picker" id="themePickerWrap">
           <button class="link-button" id="themePickerBtn" type="button">Theme</button>
           <div class="theme-picker__panel" id="themePickerPanel" style="display:none;"></div>
@@ -2297,6 +2298,872 @@
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  }
+
+  // ---------- Excel export ----------
+  // A live workbook, not a dump: every input (line item, payment, transaction, draw, equity
+  // entry...) is a plain row on its own sheet, and every total, schedule and grid is an
+  // Excel formula over those rows through named ranges — so whoever receives the file can
+  // keep adding rows and the numbers follow the same rules as the app (linked budget lines
+  // replacing their cash flow line's own budget and schedule, transactions counted through a
+  // budget line's link, the pref-return accrual). Every computed cell also carries the app's
+  // own value as its cached result, so the file reads correctly even in viewers that don't
+  // recalculate — and so a recalculated copy can be diffed against the app.
+  var EXCELJS_URL = "https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js";
+  var EXCELJS_SRI = "sha384-Pqp51FUN2/qzfxZxBCtF0stpc9ONI6MYZpVqmo8m20SoaQCzf+arZvACkLkirlPz";
+  var excelJsPromise = null;
+  // Loaded only when someone exports — the library is ~850KB and nothing else needs it.
+  function loadExcelJs() {
+    if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+    if (!excelJsPromise) {
+      excelJsPromise = new Promise(function (resolve, reject) {
+        var s = document.createElement("script");
+        s.src = EXCELJS_URL;
+        s.integrity = EXCELJS_SRI;
+        s.crossOrigin = "anonymous";
+        s.onload = function () { if (window.ExcelJS) resolve(window.ExcelJS); else reject(new Error("the Excel library didn't initialise")); };
+        s.onerror = function () { excelJsPromise = null; reject(new Error("couldn't load the Excel library — check your connection")); };
+        document.head.appendChild(s);
+      });
+    }
+    return excelJsPromise;
+  }
+
+  var XL_FIRST = 5;          // first data row on every list sheet: title, hint, totals and header sit above it
+  var XL_LIST_ROWS = 500;    // capacity of the master lists (lines, budget lines, draws, members)
+  var XL_LEDGER_ROWS = 5000; // capacity of the ledgers (payments, actuals, transactions, equity)
+  var XL_GRID_HEAD = 5;      // month header row on the grid sheets
+  var XL_GRID_FIRST = 7;     // first body row on the grid sheets (row 6 holds the month notes)
+  var XL_GRID_COL = 8;       // first month column (H) on the grid sheets
+  var XL_C = {
+    inputHead: "FFDCE8F7", calc: "FFF3F3F1", calcHead: "FFE4E3DE", category: "FFF4F1EA", total: "FFE9EEF5",
+    muted: "FF6F6E69", warn: "FFFCE4E4", tabInput: "FF2A78D6", tabOutput: "FF0A8F6B", tabInfo: "FF898781", heat: "FF2A78D6",
+  };
+  var XL_FMT = { money: "#,##0.00;[Red]-#,##0.00", grid: '#,##0;[Red]-#,##0;""', date: "yyyy-mm-dd", month: "mmm yyyy", pct: "0.00%" };
+  var XL_LEDGER_TYPES = ["Contribution", "Distribution", "Capital Return"];
+
+  function xlCol(n) { var s = ""; while (n > 0) { var m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
+  function xlDate(iso) { if (!iso) return null; var p = String(iso).slice(0, 10).split("-").map(Number); return new Date(Date.UTC(p[0], p[1] - 1, p[2] || 1)); }
+  function xlSerial(iso) { var d = xlDate(iso); return d ? d.getTime() / 86400000 + 25569 : null; }
+  function xlPad(n) { return String(n).padStart(3, "0"); }
+  function xlArgb(hex) {
+    var h = String(hex || "").replace("#", "");
+    if (h.length === 3) h = h.replace(/(.)/g, "$1$1");
+    return /^[0-9a-f]{6}$/i.test(h) ? "FF" + h.toUpperCase() : null;
+  }
+  function xlFill(argb) { return { type: "pattern", pattern: "solid", fgColor: { argb: argb } }; }
+  function xlSheetRef(sheet) { return "'" + sheet.replace(/'/g, "''") + "'"; }
+  // Dropdown source that grows with its list: the filled-in part of a key column, not all
+  // of its capacity (which would pad every dropdown with hundreds of blank entries).
+  function xlDropdown(sheet, col, capacity) {
+    var c = "$" + col + "$";
+    return "OFFSET(" + xlSheetRef(sheet) + "!" + c + XL_FIRST + ",0,0,MAX(1,COUNTA(" + xlSheetRef(sheet) + "!" + c + XL_FIRST + ":" + c + (XL_FIRST + capacity - 1) + ")),1)";
+  }
+  function xlMonthCrit(dateName, cell) { return dateName + ',">="&' + cell + "," + dateName + ',"<"&EDATE(' + cell + ",1)"; }
+  // First/last month with money in a monthly map (grid months only), as the Start/Months/End
+  // columns compute them with MINIFS/MAXIFS over the grid row.
+  function xlRangeOf(monthly, months) {
+    var hit = months.filter(function (m) { return monthly && monthly[m]; });
+    if (!hit.length) return null;
+    var s = hit[0].split("-").map(Number), e = hit[hit.length - 1].split("-").map(Number);
+    return { start: xlSerial(hit[0]), end: xlSerial(hit[hit.length - 1]), months: (e[0] - s[0]) * 12 + (e[1] - s[1]) + 1 };
+  }
+  function xlTitle(ws, title, hint) {
+    ws.getCell("A1").value = title;
+    ws.getCell("A1").font = { bold: true, size: 14 };
+    if (hint) {
+      ws.getCell("A2").value = hint;
+      ws.getCell("A2").font = { italic: true, color: { argb: XL_C.muted } };
+    }
+  }
+  function xlHeaderCell(cell, text, calc, note) {
+    cell.value = text;
+    cell.font = calc ? { bold: true, italic: true, color: { argb: XL_C.muted } } : { bold: true };
+    cell.fill = xlFill(calc ? XL_C.calcHead : XL_C.inputHead);
+    cell.alignment = { vertical: "bottom", wrapText: true };
+    cell.border = { bottom: { style: "thin", color: { argb: "FFC3C2B7" } } };
+    if (note) cell.note = note;
+  }
+
+  // One list sheet (inputs plus grey calculated columns). Columns: { header, width, fmt,
+  // name (defined name over the data rows), list (dropdown source), calc (row-5 formula,
+  // filled down the whole capacity as one shared formula, so a row typed in anywhere is
+  // picked up), result (row index -> cached value), note }.
+  function xlListSheet(wb, opts) {
+    var ws = wb.addWorksheet(opts.name, { properties: { tabColor: { argb: XL_C.tabInput } } });
+    var last = XL_FIRST + opts.capacity - 1;
+    opts.columns.forEach(function (c, i) {
+      var col = ws.getColumn(i + 1);
+      col.width = c.width || 14;
+      if (c.fmt) col.numFmt = c.fmt;
+      if (c.calc) { col.fill = xlFill(XL_C.calc); col.font = { color: { argb: XL_C.muted } }; }
+    });
+    xlTitle(ws, opts.title, opts.hint);
+    opts.columns.forEach(function (c, i) {
+      var L = xlCol(i + 1);
+      xlHeaderCell(ws.getCell(L + (XL_FIRST - 1)), c.header, !!c.calc, c.note);
+      if (c.name) opts.wb.definedNames.add(xlSheetRef(opts.name) + "!$" + L + "$" + XL_FIRST + ":$" + L + "$" + last, c.name);
+      if (c.list) {
+        ws.dataValidations.add(L + XL_FIRST + ":" + L + last, {
+          type: "list", allowBlank: true, formulae: [c.list], showErrorMessage: true, errorStyle: "warning",
+          errorTitle: "Not in the list", error: c.listError || "Pick a value from the list, or add it to its own sheet first.",
+        });
+      }
+    });
+    opts.rows.forEach(function (row, r) {
+      opts.columns.forEach(function (c, i) {
+        if (c.calc || row[i] == null || row[i] === "") return;
+        ws.getCell(XL_FIRST + r, i + 1).value = row[i];
+      });
+    });
+    opts.columns.forEach(function (c, i) {
+      if (!c.calc) return;
+      var L = xlCol(i + 1);
+      ws.fillFormula(L + XL_FIRST + ":" + L + last, c.calc, function (rowNum) {
+        var idx = rowNum - XL_FIRST;
+        return idx < opts.rows.length && c.result ? c.result(idx) : "";
+      });
+    });
+    if (opts.totals) {
+      ws.getCell("A3").value = "Total";
+      ws.getCell("A3").font = { bold: true };
+      Object.keys(opts.totals).forEach(function (colIdx) {
+        var t = opts.totals[colIdx];
+        var cell = ws.getCell(3, Number(colIdx) + 1);
+        cell.value = { formula: t.formula, result: t.result };
+        cell.font = { bold: true };
+        cell.fill = xlFill(XL_C.total);
+      });
+    }
+    ws.views = [{ state: "frozen", xSplit: opts.freezeCols || 0, ySplit: XL_FIRST - 1 }];
+    ws.autoFilter = { from: { row: XL_FIRST - 1, column: 1 }, to: { row: XL_FIRST - 1, column: opts.columns.length } };
+    return ws;
+  }
+
+  // The app's figures for one cash flow line, mirroring buildSummary(): a line with linked
+  // budget lines takes its budget, schedule and actuals from them (plus transactions put on
+  // the line directly); otherwise it uses its own payments and actual entries.
+  function xlLineFigures(proj, li) {
+    var amt = function (x) { return x.amount; };
+    var linked = (proj.budgetItems || []).filter(function (bi) { return bi.linkedLineItemId === li.id; });
+    if (!linked.length) {
+      return { linked: 0, budget: li.totalBudget || 0, sched: sum(getLineItemSchedule(li).map(amt)),
+        actual: sum(getLineItemActuals(li, proj, "li").map(amt)) };
+    }
+    return {
+      linked: linked.length,
+      budget: sum(linked.map(function (bi) { return bi.totalBudget || 0; })),
+      sched: sum(linked.map(function (bi) { return sum(getLineItemSchedule(bi).map(amt)); })),
+      actual: sum(linked.map(function (bi) { return sum(getLineItemActuals(bi, proj, "bi").map(amt)); })) +
+        sum(transactionActualsFor(proj, "li", li.id).map(amt)),
+    };
+  }
+
+  function buildExcelWorkbook(ExcelJS, proj, notes) {
+    var summary = buildSummary(proj);
+    var wb = new ExcelJS.Workbook();
+    wb.creator = "Cashflow Tracker";
+    wb.created = new Date();
+    wb.calcProperties.fullCalcOnLoad = true;
+
+    // ---- keys: stable, prefixed (so Excel never turns them into numbers) and in grid order
+    var cfKey = {}, cfOrder = [];
+    summary.categories.forEach(function (cat) { cat.lineItems.forEach(function (x) { cfOrder.push(proj.lineItems.filter(function (li) { return li.id === x.id; })[0]); }); });
+    proj.lineItems.forEach(function (li) { if (cfOrder.indexOf(li) < 0) cfOrder.push(li); });
+    cfOrder.forEach(function (li, i) { cfKey[li.id] = "CF-" + xlPad(i + 1); });
+    var catName = {};
+    proj.categories.forEach(function (c) { catName[c.id] = c.name; });
+    var secName = {};
+    (proj.budgetSections || []).forEach(function (s) { secName[s.id] = s.name; });
+    var blOrder = [];
+    (proj.budgetSections || []).map(function (s) { return s.id; }).concat([null]).forEach(function (sid) {
+      (proj.budgetItems || []).forEach(function (bi) { if ((bi.sectionId || null) === sid || (sid === null && bi.sectionId && !secName[bi.sectionId])) blOrder.push(bi); });
+    });
+    var blKey = {};
+    blOrder.forEach(function (bi, i) { blKey[bi.id] = "BL-" + xlPad(i + 1); });
+    var memberName = {}, seenNames = {};
+    (proj.capTable || []).forEach(function (m) {
+      var base = (m.name || "Member").trim() || "Member", name = base, n = 2;
+      while (seenNames[name.toLowerCase()]) name = base + " (" + (n++) + ")";
+      seenNames[name.toLowerCase()] = true;
+      memberName[m.id] = name;
+    });
+    function linkEffKey(bi) { return bi && bi.linkedLineItemId && cfKey[bi.linkedLineItemId] ? cfKey[bi.linkedLineItemId] : ""; }
+    var linkedCount = {};
+    (proj.budgetItems || []).forEach(function (bi) { var k = linkEffKey(bi); if (k) linkedCount[k] = (linkedCount[k] || 0) + 1; });
+
+    // ---- grid months: the app's own range, or a year from the project date when it's empty
+    var months = summary.months.slice();
+    if (!months.length) {
+      var startIso = (proj.projectDate || currentMonthKey()).slice(0, 7) + "-01";
+      for (var mi = 0; mi < 12; mi++) months.push(addMonths(startIso, mi));
+    }
+    var nM = months.length, mFirst = xlCol(XL_GRID_COL), mLast = xlCol(XL_GRID_COL + nM - 1);
+    var monthHeadRange = "$" + mFirst + "$" + XL_GRID_HEAD + ":$" + mLast + "$" + XL_GRID_HEAD;
+    var capSettings = proj.capTableSettings || {};
+    var drawsSorted = proj.draws.slice().sort(function (a, b) { return a.date.localeCompare(b.date); });
+
+    var S = { readme: "README", project: "Project", summary: "Summary", cf: "Cashflow", cfa: "Cashflow Actuals", timeline: "Timeline",
+      lines: "CF Line Items", pay: "CF Payments", act: "CF Actuals", bl: "Budget Lines", bpay: "Budget Payments", bact: "Budget Actuals",
+      txn: "Transactions", draws: "Draws", cap: "Cap Table", ledger: "Equity Ledger", capd: "Cap Table Detail", lists: "Lists" };
+
+    // ---- README
+    var readme = wb.addWorksheet(S.readme, { properties: { tabColor: { argb: XL_C.tabInfo } } });
+    readme.getColumn(1).width = 110;
+    [
+      [proj.name + " — Cashflow Tracker workbook", { bold: true, size: 16 }],
+      ["Exported " + new Date().toLocaleString() + ". This file is a working model — it doesn't sync back to the app.", { italic: true, color: { argb: XL_C.muted } }],
+      [""],
+      ["How it's organised", { bold: true, size: 12 }],
+      ["• Blue tabs hold the data you type in — one row per line item, payment, transaction, draw or equity entry."],
+      ["• Green tabs (Summary, Cashflow, Cashflow Actuals, Timeline, Cap Table Detail) are all formulas over those rows. Don't type in them."],
+      ["• On the blue tabs, grey columns are formulas too. Blue column headers are inputs; hover a header for notes."],
+      ["• Rows are linked by keys: cash flow lines are CF-001, CF-002…, budget lines BL-001…; members by name. Dropdowns offer the existing keys."],
+      [""],
+      ["Adding information", { bold: true, size: 12 }],
+      ["• New cash flow line: add a row on CF Line Items with a new key (e.g. the next CF-0xx), then its payments on CF Payments."],
+      ["  To show it on Cashflow / Cashflow Actuals / Timeline, insert a row inside its category, type the key in column A and copy the formulas from the row above."],
+      ["  The Check row under each grid's Grand Total shows anything scheduled (or spent) that isn't on the grid — it should read 0."],
+      ["• Payments, actuals, budget payments, budget actuals, transactions and equity entries: just add rows — every total picks them up."],
+      ["• Budget lines linked to a cash flow line replace that line's own budget and schedule, exactly as in the app; a transaction on a linked budget line counts toward its cash flow line."],
+      ["• Transactions with no date don't count anywhere. The Status column flags unassigned ones."],
+      ["• Months: change \"Cashflow first month\" on Project to shift every grid. To add months, copy the last month column one to the right (Cashflow, Cashflow Actuals, Timeline)."],
+      ["• Cap Table Detail runs from the calendar start on Project; copy its last column right to extend it. Pref return is on Project."],
+      [""],
+      ["Limits", { bold: true, size: 12 }],
+      ["• Lists hold " + XL_LIST_ROWS + " rows and ledgers " + XL_LEDGER_ROWS + ". To go further, extend the named ranges (Formulas → Name Manager) and fill the grey formula columns down."],
+      ["• Needs Excel 2019 / Microsoft 365, Google Sheets or LibreOffice (it uses MINIFS / MAXIFS)."],
+    ].forEach(function (line, i) {
+      var cell = readme.getCell(i + 1, 1);
+      cell.value = line[0];
+      if (line[1]) cell.font = line[1];
+      cell.alignment = { wrapText: true, vertical: "top" };
+    });
+
+    // ---- Project (single values, exposed as defined names)
+    var projWs = wb.addWorksheet(S.project, { properties: { tabColor: { argb: XL_C.tabInput } } });
+    xlTitle(projWs, "Project", "Settings used across the workbook. The month and cap table dates drive the grids.");
+    projWs.getColumn(1).width = 28;
+    projWs.getColumn(2).width = 44;
+    var projRows = [
+      ["Project name", proj.name || "", "Proj_Name"],
+      ["Client", proj.client || ""],
+      ["Address", proj.address || ""],
+      ["Description", proj.description || ""],
+      ["Project date", xlDate(proj.projectDate), null, XL_FMT.date],
+      ["Cashflow first month", xlDate(months[0]), "Grid_Start", XL_FMT.month, "First month column on Cashflow, Cashflow Actuals, Timeline and Summary. Change it to shift them all."],
+      ["Preferred return (annual)", (Number(capSettings.prefPercent) || 0) / 100, "Pref_Rate", XL_FMT.pct, "Simple annual pref used on Cap Table Detail."],
+      ["Cap table calendar start", xlDate(capSettings.startDate), "Cap_Start", XL_FMT.date],
+      ["Cap table calendar end", xlDate(capSettings.endDate), "Cap_End", XL_FMT.date],
+    ];
+    projRows.forEach(function (r, i) {
+      var row = 4 + i;
+      projWs.getCell(row, 1).value = r[0];
+      projWs.getCell(row, 1).font = { bold: true };
+      var v = projWs.getCell(row, 2);
+      if (r[1] != null) v.value = r[1];
+      v.fill = xlFill(XL_C.inputHead);
+      if (r[3]) v.numFmt = r[3];
+      if (r[4]) projWs.getCell(row, 1).note = r[4];
+      if (r[2]) wb.definedNames.add(xlSheetRef(S.project) + "!$B$" + row, r[2]);
+    });
+
+    // ---- Summary / grids are built after the lists below, but appear here in tab order
+    var sumWs = wb.addWorksheet(S.summary, { properties: { tabColor: { argb: XL_C.tabOutput } } });
+    var cfWs = wb.addWorksheet(S.cf, { properties: { tabColor: { argb: XL_C.tabOutput } } });
+    var cfaWs = wb.addWorksheet(S.cfa, { properties: { tabColor: { argb: XL_C.tabOutput } } });
+    var tlWs = wb.addWorksheet(S.timeline, { properties: { tabColor: { argb: XL_C.tabOutput } } });
+
+    // ---- CF Line Items
+    var lineFig = {};
+    cfOrder.forEach(function (li) { lineFig[li.id] = xlLineFigures(proj, li); });
+    var cfKeyList = xlDropdown(S.lines, "A", XL_LIST_ROWS), blKeyList = xlDropdown(S.bl, "A", XL_LIST_ROWS);
+    function fig(i, f) { return lineFig[cfOrder[i].id][f]; }
+    xlListSheet(wb, { wb: wb, name: S.lines, capacity: XL_LIST_ROWS, freezeCols: 3,
+      title: "CF Line Items", hint: "One row per cash flow line. Its payments go on CF Payments, its actual spend on CF Actuals / Transactions.",
+      columns: [
+        { header: "Key", width: 9, name: "CF_Key", note: "Unique key (CF-001, CF-002…). Payments, actuals, budget lines and transactions point at it." },
+        { header: "Code", width: 9, name: "CF_Code" },
+        { header: "Description", width: 34, name: "CF_Desc" },
+        { header: "Category", width: 20, list: xlDropdown(S.lists, "A", XL_LIST_ROWS), note: "From the Categories list on Lists. Blank = Uncategorized." },
+        { header: "Budget", width: 14, fmt: XL_FMT.money, note: "The line's own budget. Ignored while budget lines are linked to it." },
+        { header: "Linked budget lines", width: 10, calc: 'IF($A5="","",COUNTIF(BL_LinkEff,$A5))', result: function (i) { return fig(i, "linked"); } },
+        { header: "Effective budget", width: 14, fmt: XL_FMT.money, name: "CF_EffBudget", note: "Sum of linked budget lines when there are any, otherwise the line's own budget.",
+          calc: 'IF($A5="","",IF(F5>0,SUMIFS(BL_Amt,BL_LinkEff,$A5),N(E5)))', result: function (i) { return fig(i, "budget"); } },
+        { header: "Scheduled", width: 14, fmt: XL_FMT.money, name: "CF_Sched", note: "All planned payments: the line's own (CF Payments), or its linked budget lines' (Budget Payments).",
+          calc: 'IF($A5="","",SUMIFS(Pay_Amt,Pay_Eff,$A5)+SUMIFS(BPay_Amt,BPay_CF,$A5))', result: function (i) { return fig(i, "sched"); } },
+        { header: "Scheduled − budget", width: 14, fmt: XL_FMT.money, calc: 'IF($A5="","",H5-G5)', result: function (i) { return fig(i, "sched") - fig(i, "budget"); } },
+        { header: "Actual", width: 14, fmt: XL_FMT.money, name: "CF_Actual", note: "CF Actuals + linked budget lines' actuals + dated transactions counted toward this line.",
+          calc: 'IF($A5="","",SUMIFS(Act_Amt,Act_Eff,$A5)+SUMIFS(BAct_Amt,BAct_CF,$A5)+SUMIFS(Txn_Amt,Txn_EffCF,$A5,Txn_Date,"<>"))',
+          result: function (i) { return fig(i, "actual"); } },
+        { header: "Actual − budget", width: 14, fmt: XL_FMT.money, calc: 'IF($A5="","",J5-G5)', result: function (i) { return fig(i, "actual") - fig(i, "budget"); } },
+      ],
+      rows: cfOrder.map(function (li) { return [cfKey[li.id], li.code || "", li.description || "", catName[li.categoryId] || "", li.totalBudget || 0]; }),
+    });
+
+    // ---- CF Payments / CF Actuals: same shape, own ledgers
+    function cfLedgerRows(field) {
+      var rows = [];
+      cfOrder.forEach(function (li) {
+        (li[field] || []).slice().sort(function (a, b) { return a.date.localeCompare(b.date); }).forEach(function (p) {
+          rows.push({ li: li, cells: [cfKey[li.id], null, xlDate(p.date), Number(p.amount) || 0, p.note || ""] });
+        });
+      });
+      return rows;
+    }
+    function cfLedgerSheet(name, title, hint, prefix, field) {
+      var rows = cfLedgerRows(field);
+      xlListSheet(wb, { wb: wb, name: name, capacity: XL_LEDGER_ROWS, freezeCols: 2, title: title, hint: hint,
+        columns: [
+          { header: "CF line key", width: 11, name: prefix + "_Key", list: cfKeyList },
+          { header: "Line", width: 32, calc: 'IF($A5="","",IFERROR(INDEX(CF_Desc,MATCH($A5,CF_Key,0)),"⚠ unknown line key"))',
+            result: function (i) { return rows[i].li.description || ""; } },
+          { header: "Date", width: 12, fmt: XL_FMT.date, name: prefix + "_Date" },
+          { header: "Amount", width: 14, fmt: XL_FMT.money, name: prefix + "_Amt" },
+          { header: "Note", width: 30 },
+          { header: "Counts toward", width: 11, name: prefix + "_Eff",
+            note: "Blank while the line has linked budget lines — then its budget lines' entries count instead, as in the app.",
+            calc: 'IF($A5="","",IF(COUNTIF(BL_LinkEff,$A5)>0,"",$A5))',
+            result: function (i) { var k = rows[i].cells[0]; return linkedCount[k] ? "" : k; } },
+        ],
+        rows: rows.map(function (r) { return r.cells; }),
+      });
+    }
+    cfLedgerSheet(S.pay, "CF Payments", "Planned payments for each cash flow line. One row per payment.", "Pay", "payments");
+    cfLedgerSheet(S.act, "CF Actuals", "Money actually spent, entered against a cash flow line. (Transactions are on their own tab.)", "Act", "actuals");
+
+    // ---- Budget Lines
+    var blFig = blOrder.map(function (bi) {
+      var amt = function (x) { return x.amount; };
+      return { sched: sum(getLineItemSchedule(bi).map(amt)), actual: sum(getLineItemActuals(bi, proj, "bi").map(amt)) };
+    });
+    xlListSheet(wb, { wb: wb, name: S.bl, capacity: XL_LIST_ROWS, freezeCols: 3,
+      title: "Budget Lines", hint: "Contracts / expenses. Linking one to a cash flow line makes that line's budget and schedule the sum of its linked budget lines.",
+      columns: [
+        { header: "Key", width: 9, name: "BL_Key", note: "Unique key (BL-001…). Budget payments, budget actuals and transactions point at it." },
+        { header: "Section", width: 20, list: xlDropdown(S.lists, "B", XL_LIST_ROWS), note: "From the Budget sections list on Lists." },
+        { header: "Description", width: 32, name: "BL_Desc" },
+        { header: "Linked CF line", width: 11, list: cfKeyList, note: "Optional CF line key this budget line feeds." },
+        { header: "Linked line", width: 28, calc: 'IF($D5="","",IFERROR(INDEX(CF_Desc,MATCH($D5,CF_Key,0)),"⚠ unknown line key"))',
+          result: function (i) { var li = blOrder[i].linkedLineItemId && cfKey[blOrder[i].linkedLineItemId] ? findLineItemIn(proj, blOrder[i].linkedLineItemId) : null; return li ? li.description || "" : ""; } },
+        { header: "Amount", width: 14, fmt: XL_FMT.money, name: "BL_Amt" },
+        { header: "Counts toward", width: 11, name: "BL_LinkEff", note: "The linked CF line key, when that line exists.",
+          calc: 'IF(OR($A5="",$D5=""),"",IF(COUNTIF(CF_Key,$D5)>0,$D5,""))', result: function (i) { return linkEffKey(blOrder[i]); } },
+        { header: "Scheduled", width: 14, fmt: XL_FMT.money, calc: 'IF($A5="","",SUMIFS(BPay_Amt,BPay_Key,$A5))', result: function (i) { return blFig[i].sched; } },
+        { header: "Scheduled − amount", width: 14, fmt: XL_FMT.money, calc: 'IF($A5="","",H5-F5)', result: function (i) { return blFig[i].sched - (blOrder[i].totalBudget || 0); } },
+        { header: "Actual", width: 14, fmt: XL_FMT.money, note: "Budget Actuals + dated transactions on this budget line.",
+          calc: 'IF($A5="","",SUMIFS(BAct_Amt,BAct_Key,$A5)+SUMIFS(Txn_Amt,Txn_BL,$A5,Txn_Date,"<>"))', result: function (i) { return blFig[i].actual; } },
+        { header: "Actual − amount", width: 14, fmt: XL_FMT.money, calc: 'IF($A5="","",J5-F5)', result: function (i) { return blFig[i].actual - (blOrder[i].totalBudget || 0); } },
+      ],
+      rows: blOrder.map(function (bi) {
+        return [blKey[bi.id], secName[bi.sectionId] || "", bi.description || "", bi.linkedLineItemId && cfKey[bi.linkedLineItemId] ? cfKey[bi.linkedLineItemId] : "", null, bi.totalBudget || 0];
+      }),
+    });
+
+    // ---- Budget Payments / Budget Actuals
+    function blLedgerSheet(name, title, hint, prefix, field) {
+      var rows = [];
+      blOrder.forEach(function (bi) {
+        (bi[field] || []).slice().sort(function (a, b) { return a.date.localeCompare(b.date); }).forEach(function (p) {
+          rows.push({ bi: bi, cells: [blKey[bi.id], null, xlDate(p.date), Number(p.amount) || 0, p.note || ""] });
+        });
+      });
+      xlListSheet(wb, { wb: wb, name: name, capacity: XL_LEDGER_ROWS, freezeCols: 2, title: title, hint: hint,
+        columns: [
+          { header: "Budget line key", width: 11, name: prefix + "_Key", list: blKeyList },
+          { header: "Budget line", width: 32, calc: 'IF($A5="","",IFERROR(INDEX(BL_Desc,MATCH($A5,BL_Key,0)),"⚠ unknown budget line key"))',
+            result: function (i) { return rows[i].bi.description || ""; } },
+          { header: "Date", width: 12, fmt: XL_FMT.date, name: prefix + "_Date" },
+          { header: "Amount", width: 14, fmt: XL_FMT.money, name: prefix + "_Amt" },
+          { header: "Note", width: 30 },
+          { header: "Counts toward CF line", width: 12, name: prefix + "_CF", note: "The budget line's linked CF line, if any.",
+            calc: 'IF($A5="","",IFERROR(INDEX(BL_LinkEff,MATCH($A5,BL_Key,0))&"",""))', result: function (i) { return linkEffKey(rows[i].bi); } },
+        ],
+        rows: rows.map(function (r) { return r.cells; }),
+      });
+    }
+    blLedgerSheet(S.bpay, "Budget Payments", "Planned payments for each budget line.", "BPay", "payments");
+    blLedgerSheet(S.bact, "Budget Actuals", "Money actually spent, entered against a budget line.", "BAct", "actuals");
+
+    // ---- Transactions
+    var txns = (proj.transactions || []).slice().sort(function (a, b) { return (a.date || "").localeCompare(b.date || ""); });
+    function txnEffKey(t) { var id = txnEffectiveLineItemId(proj, t); return id && cfKey[id] ? cfKey[id] : ""; }
+    function txnStatus(t) {
+      if (!t.date) return "No date — not counted";
+      var hasBudget = !!(t.budgetItemId && blKey[t.budgetItemId]);
+      return hasBudget || txnEffKey(t) ? "" : "Unassigned";
+    }
+    xlListSheet(wb, { wb: wb, name: S.txn, capacity: XL_LEDGER_ROWS, freezeCols: 1,
+      title: "Transactions", hint: "Money actually spent. Assign each to a budget line and/or a CF line and it counts as an actual there, by the month of its date.",
+      columns: [
+        { header: "Date", width: 12, fmt: XL_FMT.date, name: "Txn_Date" },
+        { header: "Description", width: 34 },
+        { header: "Amount", width: 14, fmt: XL_FMT.money, name: "Txn_Amt" },
+        { header: "Budget line", width: 11, name: "Txn_BL", list: blKeyList, note: "Budget line key. If that budget line is linked to a CF line, the transaction counts toward that CF line (column F)." },
+        { header: "CF line", width: 11, list: cfKeyList, note: "CF line key — used when the budget line (if any) isn't linked to one." },
+        { header: "Counts toward CF line", width: 12, name: "Txn_EffCF",
+          calc: 'IF(COUNTA($A5:$E5)=0,"",IF(IFERROR(INDEX(BL_LinkEff,MATCH($D5,BL_Key,0)),"")<>"",INDEX(BL_LinkEff,MATCH($D5,BL_Key,0)),$E5&""))',
+          result: function (i) { return txnEffKey(txns[i]); } },
+        { header: "Status", width: 18,
+          calc: 'IF(COUNTA($A5:$E5)=0,"",IF($A5="","No date — not counted",IF(OR(AND($D5<>"",COUNTIF(BL_Key,$D5)>0),AND($F5<>"",COUNTIF(CF_Key,$F5)>0)),"","Unassigned")))',
+          result: function (i) { return txnStatus(txns[i]); } },
+      ],
+      rows: txns.map(function (t) {
+        var lineKey = t.lineItemId && cfKey[t.lineItemId] ? cfKey[t.lineItemId] : "";
+        return [xlDate(t.date), t.description || "", Number(t.amount) || 0, t.budgetItemId && blKey[t.budgetItemId] ? blKey[t.budgetItemId] : "", lineKey];
+      }),
+      totals: { 2: { formula: "SUM(Txn_Amt)", result: sum(txns.map(function (t) { return Number(t.amount) || 0; })) } },
+    });
+
+    // ---- Draws
+    xlListSheet(wb, { wb: wb, name: S.draws, capacity: XL_LIST_ROWS, freezeCols: 1,
+      title: "Draws", hint: "Funding events — loan draws, equity calls. Fill in the actual date/amount once a draw is funded.",
+      columns: [
+        { header: "Draw", width: 24, name: "Draw_Name" },
+        { header: "Date", width: 12, fmt: XL_FMT.date, name: "Draw_Date" },
+        { header: "Amount", width: 14, fmt: XL_FMT.money, name: "Draw_Amt" },
+        { header: "Source", width: 22 },
+        { header: "Actual date", width: 12, fmt: XL_FMT.date, name: "Draw_ActDate" },
+        { header: "Actual amount", width: 14, fmt: XL_FMT.money, name: "Draw_ActAmt" },
+        { header: "Variance", width: 14, fmt: XL_FMT.money, calc: 'IF(OR($A5="",$F5=""),"",$F5-$C5)',
+          result: function (i) { var d = proj.draws[i]; return d.actualAmount != null ? d.actualAmount - d.amount : ""; } },
+      ],
+      rows: proj.draws.map(function (d) { return [d.name || "", xlDate(d.date), d.amount || 0, d.source || "", xlDate(d.actualDate), d.actualAmount != null ? d.actualAmount : null]; }),
+      totals: {
+        2: { formula: "SUM(Draw_Amt)", result: sum(proj.draws.map(function (d) { return d.amount || 0; })) },
+        5: { formula: "SUM(Draw_ActAmt)", result: sum(proj.draws.map(function (d) { return d.actualAmount || 0; })) },
+        6: { formula: "SUM(G5:G" + (XL_FIRST + XL_LIST_ROWS - 1) + ")", result: sum(proj.draws.filter(function (d) { return d.actualAmount != null; }).map(function (d) { return d.actualAmount - d.amount; })) },
+      },
+    });
+
+    // ---- Cap Table + Equity Ledger
+    var capRows = summary.capTable;
+    var capById = {};
+    capRows.forEach(function (r) { capById[r.id] = r; });
+    function returned(m) { return sum((m.capitalReturns || []).map(function (r) { return r.amount; })); }
+    var proRata = 'SUM(Mem_Contrib)-SUMIFS(Mem_Contrib,Mem_Override,"<>")';
+    xlListSheet(wb, { wb: wb, name: S.cap, capacity: 100, freezeCols: 1,
+      title: "Cap Table", hint: "Members. Contributions, distributions and capital returns are entered on Equity Ledger.",
+      columns: [
+        { header: "Member", width: 24, name: "Mem_Name", note: "Unique name — Equity Ledger rows refer to it." },
+        { header: "Role", width: 8, list: xlDropdown(S.lists, "C", XL_LIST_ROWS) },
+        { header: "Ownership override", width: 12, fmt: XL_FMT.pct, name: "Mem_Override", note: "Leave blank to split the remaining % pro-rata by contributions." },
+        { header: "Contributed", width: 14, fmt: XL_FMT.money, name: "Mem_Contrib", calc: 'IF($A5="","",SUMIFS(Led_Amt,Led_Member,$A5,Led_Type,"Contribution"))',
+          result: function (i) { return capById[proj.capTable[i].id].totalContributed; } },
+        { header: "Distributed", width: 14, fmt: XL_FMT.money, calc: 'IF($A5="","",SUMIFS(Led_Amt,Led_Member,$A5,Led_Type,"Distribution"))',
+          result: function (i) { return capById[proj.capTable[i].id].totalDistributed; } },
+        { header: "Capital returned", width: 14, fmt: XL_FMT.money, calc: 'IF($A5="","",SUMIFS(Led_Amt,Led_Member,$A5,Led_Type,"Capital Return"))',
+          result: function (i) { return returned(proj.capTable[i]); } },
+        { header: "Net position", width: 14, fmt: XL_FMT.money, calc: 'IF($A5="","",D5-E5)', note: "Contributed − distributed.",
+          result: function (i) { return capById[proj.capTable[i].id].netPosition; } },
+        { header: "Ownership %", width: 12, fmt: XL_FMT.pct,
+          calc: 'IF($A5="","",IF($C5<>"",$C5,IF(' + proRata + '>0,MAX(0,1-SUM(Mem_Override))*D5/(' + proRata + '),0)))',
+          result: function (i) { return capById[proj.capTable[i].id].ownershipPercent / 100; } },
+      ],
+      rows: proj.capTable.map(function (m) { return [memberName[m.id], m.role || "LP", m.ownershipPercent == null ? null : m.ownershipPercent / 100]; }),
+      totals: {
+        3: { formula: "SUM(Mem_Contrib)", result: summary.equityTotals.totalContributed },
+        4: { formula: "SUM(E5:E104)", result: summary.equityTotals.totalDistributed },
+        5: { formula: "SUM(F5:F104)", result: sum(proj.capTable.map(returned)) },
+        6: { formula: "SUM(G5:G104)", result: summary.equityTotals.totalContributed - summary.equityTotals.totalDistributed },
+        7: { formula: "SUM(H5:H104)", result: sum(capRows.map(function (r) { return r.ownershipPercent; })) / 100 },
+      },
+    });
+    var ledgerRows = [];
+    proj.capTable.forEach(function (m) {
+      [["contributions", "Contribution"], ["distributions", "Distribution"], ["capitalReturns", "Capital Return"]].forEach(function (pair) {
+        (m[pair[0]] || []).forEach(function (e) { ledgerRows.push([memberName[m.id], pair[1], xlDate(e.date), Number(e.amount) || 0, e.note || ""]); });
+      });
+    });
+    ledgerRows.sort(function (a, b) { return (a[2] || 0) - (b[2] || 0); });
+    xlListSheet(wb, { wb: wb, name: S.ledger, capacity: XL_LEDGER_ROWS, freezeCols: 1,
+      title: "Equity Ledger", hint: "Every contribution, distribution and capital return, one row each.",
+      columns: [
+        { header: "Member", width: 24, name: "Led_Member", list: xlDropdown(S.cap, "A", 100) },
+        { header: "Type", width: 16, name: "Led_Type", list: xlDropdown(S.lists, "D", XL_LEDGER_TYPES.length), listError: "Use one of: " + XL_LEDGER_TYPES.join(", ") + "." },
+        { header: "Date", width: 12, fmt: XL_FMT.date, name: "Led_Date" },
+        { header: "Amount", width: 14, fmt: XL_FMT.money, name: "Led_Amt" },
+        { header: "Note", width: 30 },
+      ],
+      rows: ledgerRows,
+    });
+
+    var capdWs = wb.addWorksheet(S.capd, { properties: { tabColor: { argb: XL_C.tabOutput } } }); // filled in below
+
+    // ---- Lists (dropdown sources)
+    var listsWs = wb.addWorksheet(S.lists, { properties: { tabColor: { argb: XL_C.tabInput } } });
+    xlTitle(listsWs, "Lists", "Dropdown sources. Add categories and sections here; the equity types are fixed (formulas look for them).");
+    [["Categories", proj.categories.map(function (c) { return c.name; })],
+     ["Budget sections", (proj.budgetSections || []).map(function (s) { return s.name; })],
+     ["Member roles", ["GP", "LP"]],
+     ["Equity entry types", XL_LEDGER_TYPES]].forEach(function (list, i) {
+      listsWs.getColumn(i + 1).width = 26;
+      xlHeaderCell(listsWs.getCell(XL_FIRST - 1, i + 1), list[0], i === 3);
+      list[1].forEach(function (v, r) { listsWs.getCell(XL_FIRST + r, i + 1).value = v; });
+    });
+    listsWs.views = [{ state: "frozen", ySplit: XL_FIRST - 1 }];
+
+    // ---- Grid layout shared by Cashflow, Cashflow Actuals, Timeline and Summary
+    var layout = [], gridRow = XL_GRID_FIRST;
+    summary.categories.forEach(function (cat) {
+      layout.push({ type: "cat", row: gridRow++, cat: cat });
+      var first = gridRow;
+      cat.lineItems.forEach(function (x) { layout.push({ type: "line", row: gridRow++, li: x, key: cfKey[x.id] }); });
+      layout.push({ type: "sub", row: gridRow++, cat: cat, first: first, last: gridRow - 2 });
+    });
+    var grandRow = gridRow, checkRow = gridRow + 2;
+    layout.push({ type: "grand", row: grandRow });
+    var subRows = layout.filter(function (x) { return x.type === "sub"; }).map(function (x) { return x.row; });
+    var schedOnGrid = sum(months.map(function (m) { return summary.grandTotal.monthly[m] || 0; }));
+    var actualOnGrid = sum(months.map(function (m) { return summary.grandTotal.actualMonthly[m] || 0; }));
+    var allSched = sum(cfOrder.map(function (li) { return lineFig[li.id].sched; }));
+    var allActual = sum(cfOrder.map(function (li) { return lineFig[li.id].actual; }));
+
+    function gridData(item, kind) {
+      if (item.type === "line") return { monthly: kind === "plan" ? item.li.monthly : item.li.actualMonthly, total: kind === "plan" ? item.li.totalBudget : item.li.actualTotal };
+      if (item.type === "sub") return { monthly: kind === "plan" ? item.cat.subtotal : item.cat.actualSubtotal, total: kind === "plan" ? item.cat.subtotalTotal : item.cat.actualSubtotalTotal };
+      return { monthly: kind === "plan" ? summary.grandTotal.monthly : summary.grandTotal.actualMonthly, total: kind === "plan" ? summary.grandTotal.total : summary.grandTotal.actualTotal };
+    }
+    function rangeFormulas(ws, r, monthly) {
+      var row = "$" + mFirst + r + ":$" + mLast + r;
+      var rg = xlRangeOf(monthly, months);
+      ws.getCell(r, 5).value = { formula: 'IF(COUNTIF(' + row + ',"<>0")=0,"",_xlfn.MINIFS(' + monthHeadRange + "," + row + ',"<>0"))', result: rg ? rg.start : "" };
+      ws.getCell(r, 7).value = { formula: 'IF(COUNTIF(' + row + ',"<>0")=0,"",_xlfn.MAXIFS(' + monthHeadRange + "," + row + ',"<>0"))', result: rg ? rg.end : "" };
+      ws.getCell(r, 6).value = { formula: 'IF(E' + r + '="","",(YEAR(G' + r + ")-YEAR(E" + r + "))*12+MONTH(G" + r + ")-MONTH(E" + r + ")+1)", result: rg ? rg.months : "" };
+    }
+    function styleGridRow(ws, item, lastCol) {
+      var font = item.type === "line" ? null : { bold: true, size: item.type === "grand" ? 12 : 11 };
+      var fill = item.type === "cat" ? XL_C.category : item.type === "grand" ? XL_C.total : null;
+      for (var c = 1; c <= lastCol; c++) {
+        var cell = ws.getCell(item.row, c);
+        if (font) cell.font = font;
+        if (fill) cell.fill = xlFill(fill);
+        if (item.type === "sub") cell.border = { top: { style: "thin", color: { argb: "FFC3C2B7" } } };
+        if (item.type === "grand") cell.border = { top: { style: "double", color: { argb: "FF898781" } } };
+      }
+    }
+    function gridHeader(ws, title, hint, budgetHeader) {
+      // Column formats first: ExcelJS applies a column's format to every cell already in it,
+      // so setting them after the headers would overwrite the month-header date format.
+      [8, 8, 34, 14, 10, 7, 10].forEach(function (w, i) { ws.getColumn(i + 1).width = w; });
+      ws.getColumn(1).font = { color: { argb: XL_C.muted } };
+      ws.getColumn(4).numFmt = XL_FMT.grid;
+      [5, 7].forEach(function (c) { ws.getColumn(c).numFmt = XL_FMT.month; });
+      for (var c = XL_GRID_COL; c < XL_GRID_COL + nM; c++) {
+        ws.getColumn(c).width = 11;
+        ws.getColumn(c).numFmt = XL_FMT.grid;
+      }
+      xlTitle(ws, title, hint);
+      ws.getCell("C3").value = "First month";
+      ws.getCell("C3").font = { color: { argb: XL_C.muted } };
+      ws.getCell("D3").value = { formula: "Grid_Start", result: xlSerial(months[0]) };
+      ws.getCell("D3").numFmt = XL_FMT.month;
+      ["Key", "Code", "Line item", budgetHeader, "Start", "Months", "End"].forEach(function (h, i) {
+        xlHeaderCell(ws.getCell(XL_GRID_HEAD, i + 1), h, true);
+      });
+      ws.getCell(XL_GRID_HEAD, 1).note = "CF line key. To add a line to this grid, insert a row in its category, type its key here and copy the formulas from the row above.";
+      months.forEach(function (m, i) {
+        var c = XL_GRID_COL + i;
+        ws.getCell(XL_GRID_HEAD - 1, c).value = "Month " + (i + 1);
+        ws.getCell(XL_GRID_HEAD - 1, c).font = { size: 9, color: { argb: XL_C.muted } };
+        ws.getCell(XL_GRID_HEAD - 1, c).alignment = { horizontal: "right" };
+        var h = ws.getCell(XL_GRID_HEAD, c);
+        h.value = i === 0 ? { formula: "Grid_Start", result: xlSerial(m) } : { formula: "EDATE(" + xlCol(c - 1) + XL_GRID_HEAD + ",1)", result: xlSerial(m) };
+        xlHeaderCell(h, h.value, true);
+        h.numFmt = XL_FMT.month;
+        h.alignment = { horizontal: "right" };
+      });
+      ws.getCell("D3").numFmt = XL_FMT.month;
+      ws.views = [{ state: "frozen", xSplit: 7, ySplit: XL_GRID_FIRST - 1 }];
+    }
+
+    // kind "plan": scheduled payments; kind "actual": actual spend
+    function buildGrid(ws, kind) {
+      var plan = kind === "plan";
+      gridHeader(ws, plan ? "Cashflow — scheduled" : "Cashflow — actuals",
+        plan ? "Monthly schedule per cash flow line, from CF Payments and linked budget lines' Budget Payments."
+          : "Monthly actual spend per cash flow line, from CF Actuals, linked budget lines' Budget Actuals and Transactions.",
+        plan ? "Budget" : "Actual total");
+      ws.getCell(XL_GRID_FIRST - 1, 3).value = plan ? "Notes" : "";
+      if (plan) {
+        months.forEach(function (m, i) {
+          var cell = ws.getCell(XL_GRID_FIRST - 1, XL_GRID_COL + i);
+          if (notes[m]) cell.value = notes[m];
+          cell.font = { italic: true, size: 9 };
+          cell.alignment = { wrapText: true, vertical: "top" };
+        });
+        ws.getRow(XL_GRID_FIRST - 1).font = { italic: true };
+      }
+      var lastCol = XL_GRID_COL + nM - 1;
+      layout.forEach(function (item) {
+        var r = item.row;
+        styleGridRow(ws, item, lastCol);
+        if (item.type === "cat") { ws.getCell(r, 3).value = item.cat.name; return; }
+        var data = gridData(item, kind);
+        if (item.type === "line") {
+          ws.getCell(r, 1).value = item.key;
+          var match = "MATCH($A" + r + ",CF_Key,0)";
+          ws.getCell(r, 2).value = { formula: "IFERROR(INDEX(CF_Code," + match + ")&\"\",\"\")", result: item.li.code || "" };
+          ws.getCell(r, 3).value = { formula: "IFERROR(INDEX(CF_Desc," + match + ')&"","⚠ "&$A' + r + '&" not on CF Line Items")', result: item.li.description || "" };
+          ws.getCell(r, 4).value = { formula: "IFERROR(INDEX(" + (plan ? "CF_EffBudget" : "CF_Actual") + "," + match + "),0)", result: data.total };
+          months.forEach(function (m, i) {
+            var c = XL_GRID_COL + i, head = xlCol(c) + "$" + XL_GRID_HEAD;
+            var f = plan
+              ? "SUMIFS(Pay_Amt,Pay_Eff,$A" + r + "," + xlMonthCrit("Pay_Date", head) + ")+SUMIFS(BPay_Amt,BPay_CF,$A" + r + "," + xlMonthCrit("BPay_Date", head) + ")"
+              : "SUMIFS(Act_Amt,Act_Eff,$A" + r + "," + xlMonthCrit("Act_Date", head) + ")+SUMIFS(BAct_Amt,BAct_CF,$A" + r + "," + xlMonthCrit("BAct_Date", head) +
+                ")+SUMIFS(Txn_Amt,Txn_EffCF,$A" + r + "," + xlMonthCrit("Txn_Date", head) + ")";
+            ws.getCell(r, c).value = { formula: f, result: data.monthly[m] || 0 };
+          });
+          if (plan) {
+            var rowColor = xlArgb(item.li.color);
+            [3, 4].forEach(function (c) { if (rowColor) ws.getCell(r, c).fill = xlFill(rowColor); });
+            months.forEach(function (m, i) {
+              var cellColor = xlArgb(getCellColor(item.li.id, m)) || rowColor;
+              if (cellColor) ws.getCell(r, XL_GRID_COL + i).fill = xlFill(cellColor);
+            });
+          }
+        } else {
+          ws.getCell(r, 3).value = item.type === "sub" ? "Total " + item.cat.name : "Grand Total";
+          var parts = item.type === "sub" ? null : subRows;
+          ws.getCell(r, 4).value = { formula: parts ? parts.map(function (x) { return "D" + x; }).join("+") || "0" : "SUM(D" + item.first + ":D" + item.last + ")", result: data.total };
+          months.forEach(function (m, i) {
+            var L = xlCol(XL_GRID_COL + i);
+            ws.getCell(r, XL_GRID_COL + i).value = {
+              formula: parts ? parts.map(function (x) { return L + x; }).join("+") || "0" : "SUM(" + L + item.first + ":" + L + item.last + ")",
+              result: data.monthly[m] || 0,
+            };
+          });
+        }
+        rangeFormulas(ws, r, data.monthly);
+      });
+      var label = ws.getCell(checkRow, 3), chk = ws.getCell(checkRow, 4);
+      label.value = plan ? "Check: scheduled, not on this grid" : "Check: actuals, not on this grid";
+      label.font = { italic: true, color: { argb: XL_C.muted } };
+      label.note = "All " + (plan ? "scheduled payments" : "actual spend") + " on CF Line Items minus this grid's Grand Total. Not 0 means a CF line is missing from the grid or money falls outside the months shown.";
+      chk.value = { formula: "SUM(" + (plan ? "CF_Sched" : "CF_Actual") + ")-SUM(" + mFirst + grandRow + ":" + mLast + grandRow + ")", result: round2((plan ? allSched : allActual) - (plan ? schedOnGrid : actualOnGrid)) };
+      chk.numFmt = XL_FMT.money;
+      ws.addConditionalFormatting({ ref: "D" + checkRow, rules: [{ type: "expression", formulae: ["ABS(D" + checkRow + ")>0.005"], style: { fill: xlFill(XL_C.warn), font: { bold: true, color: { argb: "FFC23B3B" } } } }] });
+    }
+    buildGrid(cfWs, "plan");
+    buildGrid(cfaWs, "actual");
+
+    // ---- Timeline: the scheduled grid, colour-scaled per row like the app's heatmap
+    gridHeader(tlWs, "Timeline", "The Cashflow grid as a heatmap — each row shaded relative to its own peak month. Mirrors the Cashflow rows.", "Budget");
+    layout.forEach(function (item) {
+      var r = item.row;
+      styleGridRow(tlWs, item, XL_GRID_COL + nM - 1);
+      if (item.type === "cat") { tlWs.getCell(r, 3).value = { formula: xlSheetRef(S.cf) + "!C" + r, result: item.cat.name }; return; }
+      var data = gridData(item, "plan");
+      [1, 2, 3, 4, 5, 6, 7].forEach(function (c) {
+        var L = xlCol(c);
+        var res = c === 1 ? (item.key || "") : c === 2 ? (item.li ? item.li.code || "" : "") : c === 3 ? (item.type === "line" ? item.li.description || "" : item.type === "sub" ? "Total " + item.cat.name : "Grand Total") : c === 4 ? data.total : null;
+        if (c >= 5) {
+          var rg = xlRangeOf(data.monthly, months);
+          res = rg ? [rg.start, rg.months, rg.end][c - 5] : "";
+        }
+        tlWs.getCell(r, c).value = { formula: "IF(" + xlSheetRef(S.cf) + "!" + L + r + '="","",' + xlSheetRef(S.cf) + "!" + L + r + ")", result: res };
+      });
+      months.forEach(function (m, i) {
+        var L = xlCol(XL_GRID_COL + i);
+        tlWs.getCell(r, XL_GRID_COL + i).value = { formula: xlSheetRef(S.cf) + "!" + L + r, result: data.monthly[m] || 0 };
+      });
+      tlWs.addConditionalFormatting({ ref: mFirst + r + ":" + mLast + r, rules: [{ type: "colorScale",
+        cfvo: [{ type: "num", value: 0 }, { type: "max" }], color: [{ argb: "FFFFFFFF" }, { argb: XL_C.heat }] }] });
+    });
+
+    // ---- Summary: budget by year, draw request (pick a draw), cap table
+    sumWs.getColumn(1).width = 3;
+    sumWs.getColumn(2).width = 34;
+    sumWs.getColumn(3).width = 14;
+    var years = Array.from(new Set(months.map(yearOf))).sort();
+    for (var yc = 4; yc < 4 + Math.max(years.length, 6); yc++) sumWs.getColumn(yc).width = 14;
+    xlTitle(sumWs, "Summary", "Budget totals by year, the draw request for a chosen draw, and the cap table — all formulas over the other sheets.");
+    var cfMonths = xlSheetRef(S.cf) + "!" + monthHeadRange;
+    function cfRowRange(r) { return xlSheetRef(S.cf) + "!$" + mFirst + r + ":$" + mLast + r; }
+    function sumSection(row, title) {
+      sumWs.getCell(row, 2).value = title;
+      sumWs.getCell(row, 2).font = { bold: true, size: 12 };
+      return row + 1;
+    }
+    function mirrorRows(startRow, valueCols) {
+      // valueCols: [{ col, header, formula(cfRow) , result(item) }]
+      var r = startRow;
+      layout.forEach(function (item) {
+        var out = { type: item.type, row: r };
+        styleGridRow(sumWs, out, 3 + valueCols.length);
+        sumWs.getCell(r, 2).value = { formula: xlSheetRef(S.cf) + "!C" + item.row,
+          result: item.type === "cat" ? item.cat.name : item.type === "line" ? item.li.description || "" : item.type === "sub" ? "Total " + item.cat.name : "Grand Total" };
+        if (item.type !== "cat") {
+          var data = gridData(item, "plan");
+          sumWs.getCell(r, 3).value = { formula: xlSheetRef(S.cf) + "!D" + item.row, result: data.total };
+          sumWs.getCell(r, 3).numFmt = XL_FMT.grid;
+          valueCols.forEach(function (vc) {
+            var cell = sumWs.getCell(r, vc.col);
+            cell.value = { formula: vc.formula(item.row), result: vc.result(data.monthly) };
+            cell.numFmt = XL_FMT.grid;
+          });
+        }
+        r++;
+      });
+      return r;
+    }
+    var row = sumSection(3, "Budget Totals by Year");
+    xlHeaderCell(sumWs.getCell(row, 2), "Line item", true);
+    xlHeaderCell(sumWs.getCell(row, 3), "Budget", true);
+    var yearHeadRow = row;
+    var yearCols = years.map(function (y, i) {
+      var c = 4 + i, cell = sumWs.getCell(row, c);
+      xlHeaderCell(cell, i === 0 ? { formula: "YEAR(Grid_Start)", result: Number(y) } : { formula: xlCol(c - 1) + row + "+1", result: Number(y) }, true);
+      cell.numFmt = "0";
+      return {
+        col: c,
+        formula: function (cfRow) { return "SUMPRODUCT((YEAR(" + cfMonths + ")=" + xlCol(c) + "$" + yearHeadRow + ")*" + cfRowRange(cfRow) + ")"; },
+        result: function (monthly) { return sum(months.filter(function (m) { return yearOf(m) === y; }).map(function (m) { return monthly[m] || 0; })); },
+      };
+    });
+    row = mirrorRows(row + 1, yearCols) + 2;
+
+    row = sumSection(row, "Draw Request Summary");
+    var activeDrawId = selectedDrawId || (drawsSorted.length ? drawsSorted[drawsSorted.length - 1].id : null);
+    var activeDraw = drawsSorted.filter(function (d) { return d.id === activeDrawId; })[0] || null;
+    // Same period rule as the app: from the month after the previous (earlier-dated) draw,
+    // or the first grid month, through the chosen draw's month.
+    var prevDraw = activeDraw ? drawsSorted.filter(function (d) { return d.date.slice(0, 10) < activeDraw.date.slice(0, 10); }).pop() : null;
+    var periodFrom = activeDraw ? (prevDraw ? addMonths(prevDraw.date.slice(0, 7) + "-01", 1) : months[0]) : null;
+    var periodTo = activeDraw ? activeDraw.date.slice(0, 7) + "-01" : null;
+    var periodMonths = activeDraw ? months.filter(function (m) { return m >= periodFrom && m <= periodTo; }) : [];
+    var drawSelRow = row;
+    var hasActual = !!(activeDraw && activeDraw.actualAmount != null);
+    var prevDate = "_xlfn.MAXIFS(Draw_Date,Draw_Date,\"<\"&C" + (drawSelRow + 1) + ")";
+    var drawFields = [
+      ["Draw", activeDraw ? activeDraw.name : "", null],
+      ["Draw date", { formula: "IFERROR(INDEX(Draw_Date,MATCH($C$" + drawSelRow + ",Draw_Name,0)),\"\")", result: activeDraw ? xlSerial(activeDraw.date) : "" }, XL_FMT.date],
+      ["Period from", { formula: "IFERROR(IF(C" + (drawSelRow + 1) + "=\"\",\"\",IF(" + prevDate + "=0,Grid_Start,EDATE(DATE(YEAR(" + prevDate + "),MONTH(" + prevDate + "),1),1))),\"\")", result: activeDraw ? xlSerial(periodFrom) : "" }, XL_FMT.month],
+      ["Period to", { formula: "IFERROR(DATE(YEAR(C" + (drawSelRow + 1) + "),MONTH(C" + (drawSelRow + 1) + "),1),\"\")", result: activeDraw ? xlSerial(periodTo) : "" }, XL_FMT.month],
+      ["Projected amount", { formula: "IFERROR(INDEX(Draw_Amt,MATCH($C$" + drawSelRow + ",Draw_Name,0)),\"\")", result: activeDraw ? activeDraw.amount : "" }, XL_FMT.money],
+      // &"" then -- keeps a blank actual blank instead of turning it into 0.
+      ["Actual amount", { formula: "IFERROR(--(INDEX(Draw_ActAmt,MATCH($C$" + drawSelRow + ",Draw_Name,0))&\"\"),\"\")", result: hasActual ? activeDraw.actualAmount : "" }, XL_FMT.money],
+      ["Variance", { formula: "IF(C" + (drawSelRow + 5) + "=\"\",\"\",C" + (drawSelRow + 5) + "-C" + (drawSelRow + 4) + ")", result: hasActual ? activeDraw.actualAmount - activeDraw.amount : "" }, XL_FMT.money],
+    ];
+    drawFields.forEach(function (f, i) {
+      sumWs.getCell(row + i, 2).value = f[0];
+      sumWs.getCell(row + i, 2).font = { bold: i === 0 };
+      var cell = sumWs.getCell(row + i, 3);
+      cell.value = f[1];
+      if (f[2]) cell.numFmt = f[2];
+    });
+    var sel = sumWs.getCell(drawSelRow, 3);
+    sel.fill = xlFill(XL_C.inputHead);
+    sel.font = { bold: true };
+    sel.note = "Pick a draw. The period runs from the month after the previous draw (by date) through this draw's month.";
+    sumWs.dataValidations.add("C" + drawSelRow, { type: "list", allowBlank: true, formulae: [xlDropdown(S.draws, "A", XL_LIST_ROWS)] });
+    row += drawFields.length + 1;
+    xlHeaderCell(sumWs.getCell(row, 2), "Line item", true);
+    xlHeaderCell(sumWs.getCell(row, 3), "Budget", true);
+    xlHeaderCell(sumWs.getCell(row, 4), "Draw period", true);
+    var fromCell = "$C$" + (drawSelRow + 2), toCell = "$C$" + (drawSelRow + 3);
+    row = mirrorRows(row + 1, [{
+      col: 4,
+      formula: function (cfRow) { return "IFERROR(SUMPRODUCT((" + cfMonths + ">=" + fromCell + ")*(" + cfMonths + "<=" + toCell + ")*" + cfRowRange(cfRow) + "),0)"; },
+      result: function (monthly) { return sum(periodMonths.map(function (m) { return monthly[m] || 0; })); },
+    }]) + 2;
+
+    row = sumSection(row, "Cap Table Summary");
+    ["Member", "Role", "Ownership %", "Contributed", "Distributed", "Net position"].forEach(function (h, i) { xlHeaderCell(sumWs.getCell(row, 2 + i), h, true); });
+    row++;
+    proj.capTable.forEach(function (m, i) {
+      var src = XL_FIRST + i, r2 = capById[m.id];
+      var capRef = function (col) { return xlSheetRef(S.cap) + "!" + col + src; };
+      [[capRef("A"), memberName[m.id], null], [capRef("B"), m.role || "", null], [capRef("H"), r2.ownershipPercent / 100, XL_FMT.pct],
+       [capRef("D"), r2.totalContributed, XL_FMT.grid], [capRef("E"), r2.totalDistributed, XL_FMT.grid], [capRef("G"), r2.netPosition, XL_FMT.grid]].forEach(function (v, j) {
+        var cell = sumWs.getCell(row, 2 + j);
+        cell.value = { formula: v[0], result: v[1] };
+        if (v[2]) cell.numFmt = v[2];
+      });
+      row++;
+    });
+    sumWs.views = [{ state: "frozen", ySplit: 2 }];
+
+    // ---- Cap Table Detail: monthly capital + simple pref accrual per member
+    xlTitle(capdWs, "Cap Table Detail", "Monthly capital account and preferred return per member. Pref accrues on the prior month's closing capital; capital returns reduce it going forward.");
+    capdWs.getColumn(1).width = 30;
+    var detail = computeCapTableDetail(proj);
+    if (!detail.months.length || !proj.capTable.length) {
+      capdWs.getCell("A4").value = proj.capTable.length ? "Set the cap table calendar start and end on Project, then re-export to build this grid." : "Add members on Cap Table, then re-export to build this grid.";
+      capdWs.getCell("A4").font = { italic: true };
+    } else {
+      var dm = detail.months, dc = 2, dHead = 4;
+      dm.forEach(function (m, i) {
+        capdWs.getColumn(dc + i).width = 12;
+        capdWs.getColumn(dc + i).numFmt = XL_FMT.grid;
+      });
+      dm.forEach(function (m, i) {
+        var c = dc + i, cell = capdWs.getCell(dHead, c);
+        xlHeaderCell(cell, i === 0 ? { formula: "DATE(YEAR(Cap_Start),MONTH(Cap_Start),1)", result: xlSerial(m) } : { formula: "EDATE(" + xlCol(c - 1) + dHead + ",1)", result: xlSerial(m) }, true);
+        cell.numFmt = XL_FMT.month;
+        cell.alignment = { horizontal: "right" };
+      });
+      xlHeaderCell(capdWs.getCell(dHead, 1), "Member / metric", true);
+      var dr = dHead + 1, block = 6;
+      var memberRows = proj.capTable.map(function (m, i) { return { m: m, d: detail.members[i], top: dHead + 1 + i * block }; });
+      var totRow = dHead + 1 + proj.capTable.length * block;
+      memberRows.forEach(function (mr, i) {
+        var top = mr.top, nameRef = xlSheetRef(S.cap) + "!$A$" + (XL_FIRST + i), roleRef = xlSheetRef(S.cap) + "!$B$" + (XL_FIRST + i);
+        var head = capdWs.getCell(top, 1);
+        head.value = { formula: nameRef + '&" ("&' + roleRef + '&")"', result: memberName[mr.m.id] + " (" + (mr.m.role || "") + ")" };
+        styleGridRow(capdWs, { type: "cat", row: top }, dc + dm.length - 1);
+        [["Capital", "capitalByMonth"], ["Pref accrual", "prefByMonth"], ["Cumulative pref", null], ["Pref + capital", "totalByMonth"], ["% Ownership", "ownershipByMonth"]].forEach(function (lbl, k) {
+          capdWs.getCell(top + 1 + k, 1).value = lbl[0];
+          if (k === 3) styleGridRow(capdWs, { type: "sub", row: top + 1 + k }, dc + dm.length - 1);
+        });
+        var cum = 0;
+        dm.forEach(function (m, j) {
+          var c = dc + j, L = xlCol(c), P = xlCol(c - 1), hd = L + "$" + dHead;
+          var led = function (type) { return "SUMIFS(Led_Amt,Led_Member," + nameRef + ',Led_Type,"' + type + '",' + xlMonthCrit("Led_Date", hd) + ")"; };
+          cum = round2(cum + mr.d.prefByMonth[m]);
+          capdWs.getCell(top + 1, c).value = { formula: (j === 0 ? "" : P + (top + 1) + "+") + led("Contribution") + "-" + led("Capital Return"), result: mr.d.capitalByMonth[m] };
+          capdWs.getCell(top + 2, c).value = { formula: j === 0 ? "0" : "ROUND(" + P + (top + 1) + "*Pref_Rate/12,2)", result: mr.d.prefByMonth[m] };
+          capdWs.getCell(top + 3, c).value = { formula: (j === 0 ? "" : P + (top + 3) + "+") + L + (top + 2), result: cum };
+          capdWs.getCell(top + 4, c).value = { formula: L + (top + 1) + "+" + L + (top + 3), result: mr.d.totalByMonth[m] };
+          var own = capdWs.getCell(top + 5, c);
+          own.value = { formula: "IF(" + L + totRow + ">0," + L + (top + 1) + "/" + L + totRow + ",0)", result: mr.d.ownershipByMonth[m] / 100 };
+          own.numFmt = XL_FMT.pct;
+        });
+      });
+      [["Total capital", 1, "capitalByMonth"], ["Total pref accrued", 2, "prefByMonth"], ["Total pref + capital", 4, "totalByMonth"]].forEach(function (t, k) {
+        var r3 = totRow + k;
+        capdWs.getCell(r3, 1).value = t[0];
+        styleGridRow(capdWs, { type: "grand", row: r3 }, dc + dm.length - 1);
+        dm.forEach(function (m, j) {
+          var L = xlCol(dc + j);
+          capdWs.getCell(r3, dc + j).value = { formula: memberRows.map(function (mr) { return L + (mr.top + t[1]); }).join("+"), result: detail.totals[t[2]][m] };
+        });
+      });
+      capdWs.views = [{ state: "frozen", xSplit: 1, ySplit: dHead }];
+    }
+    return wb;
+  }
+  function findLineItemIn(proj, id) { return proj.lineItems.filter(function (li) { return li.id === id; })[0] || null; }
+
+  function exportExcel() {
+    showToast("Building Excel file…");
+    loadExcelJs().then(function (ExcelJS) {
+      var wb = buildExcelWorkbook(ExcelJS, project, monthNotes || {});
+      return wb.xlsx.writeBuffer();
+    }).then(function (buf) {
+      var blob = new Blob([buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = (project.name.replace(/[^a-z0-9 -]/gi, "").trim() || "project") + " - cashflow.xlsx";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+      showToast("Excel file downloaded");
+    }).catch(function (err) {
+      showToast("Excel export failed: " + (err && err.message ? err.message : err));
+    });
   }
 
   // ---------- render orchestration ----------
@@ -5202,6 +6069,11 @@
     if (isOpen) { panel.style.display = "none"; return; }
     renderExportPanel();
     panel.style.display = "flex";
+  });
+
+  document.getElementById("exportExcelBtn").addEventListener("click", function () {
+    document.getElementById("hamburgerPanel").style.display = "none";
+    exportExcel();
   });
 
   // ---------- hamburger menu ----------
