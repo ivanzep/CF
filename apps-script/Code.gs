@@ -39,7 +39,7 @@ var TAB_SCHEMA = {
   LineItems: ["id", "categoryId", "code", "description", "totalBudget", "scheduleMode", "startDate", "endDate", "sortOrder", "color"],
   Payments: ["id", "lineItemId", "date", "amount", "note"],
   LineItemActuals: ["id", "lineItemId", "date", "amount", "note"],
-  Draws: ["id", "name", "date", "amount", "source", "sortOrder", "actualDate", "actualAmount"],
+  Draws: ["id", "name", "date", "amount", "source", "sortOrder", "actualDate", "actualAmount", "periodStart", "periodEnd"],
   CapTable: ["id", "name", "role", "ownershipPercent", "sortOrder"],
   Contributions: ["id", "memberId", "date", "amount", "note"],
   Distributions: ["id", "memberId", "date", "amount", "note"],
@@ -59,7 +59,7 @@ var DATE_COLUMNS = {
   LineItems: [7, 8],
   Payments: [3],
   LineItemActuals: [3],
-  Draws: [3, 7],
+  Draws: [3, 7, 9, 10],
   Contributions: [3],
   Distributions: [3],
   CapitalReturns: [3],
@@ -327,7 +327,8 @@ function getProject() {
     lineItems: lineItems,
     draws: readTab_("Draws").map(function (row) {
       return { id: str_(row[0]), name: str_(row[1]), date: str_(row[2]), amount: num_(row[3]), source: strOrNull_(row[4]), sortOrder: num_(row[5]),
-        actualDate: strOrNull_(row[6]), actualAmount: numOrNull_(row[7]) };
+        actualDate: strOrNull_(row[6]), actualAmount: numOrNull_(row[7]),
+        periodStart: strOrNull_(row[8]), periodEnd: strOrNull_(row[9]) };
     }),
     capTable: capTable,
     budgetSections: readTab_("BudgetSections").map(function (row) {
@@ -365,7 +366,8 @@ function saveProject(project) {
     return acc.concat((li.actuals || []).map(function (a) { return [a.id, li.id, a.date, a.amount, a.note || ""]; }));
   }, []));
   writeTab_("Draws", project.draws.map(function (d) {
-    return [d.id, d.name, d.date, d.amount, d.source || "", d.sortOrder, d.actualDate || "", d.actualAmount == null ? "" : d.actualAmount];
+    return [d.id, d.name, d.date, d.amount, d.source || "", d.sortOrder, d.actualDate || "", d.actualAmount == null ? "" : d.actualAmount,
+      d.periodStart || "", d.periodEnd || ""];
   }));
   writeTab_("CapTable", project.capTable.map(function (m) { return [m.id, m.name, m.role, m.ownershipPercent == null ? "" : m.ownershipPercent, m.sortOrder]; }));
   writeTab_("Contributions", project.capTable.reduce(function (acc, m) {
