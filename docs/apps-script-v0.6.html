@@ -1359,9 +1359,9 @@
         '<button type="button" class="payment-add__toggle-btn' + (mode === "specific" ? " payment-add__toggle-btn--active" : "") + '" data-addmode-btn="' + fullKey + '" data-addmode-value="specific">Specific date</button>' +
         '<button type="button" class="payment-add__toggle-btn' + (mode === "spread" ? " payment-add__toggle-btn--active" : "") + '" data-addmode-btn="' + fullKey + '" data-addmode-value="spread">Spread evenly</button>' +
       "</div><div class=\"payment-add__fields\">";
-    // Actuals use the YYYY/MM/DD date field; the planned-payment tables keep the native one.
+    // Budget and actuals both use the native calendar date picker.
     function dateField(attr) {
-      return kind === "actual" ? slashDateHtml("", attr + '="' + fullKey + '"') : '<input type="date" ' + attr + '="' + fullKey + '" />';
+      return '<input type="date" ' + attr + '="' + fullKey + '" />';
     }
     if (mode === "spread") {
       html += "<label>Start" + dateField("data-addnew-start") + "</label>" +
@@ -4888,7 +4888,7 @@
     entries.forEach(function (e) {
       if (e.a) {
         var a = e.a;
-        html += "<tr><td>" + slashDateHtml(a.date, 'data-edit-actual-date="' + key + "|" + a.id + '"', "editable-text") + "</td>" +
+        html += '<tr><td><input type="date" class="editable-text" value="' + esc(a.date.slice(0, 10)) + '" data-edit-actual-date="' + key + "|" + a.id + '" /></td>' +
           '<td><input type="number" class="editable-number" value="' + a.amount + '" data-edit-actual-amount="' + key + "|" + a.id + '" /></td>' +
           '<td><input type="text" class="editable-text" placeholder="note (optional)" value="' + esc(a.note || "") + '" data-edit-actual-note="' + key + "|" + a.id + '" /></td>' +
           '<td><button class="link-button" data-remove-actual="' + key + "|" + a.id + '">remove</button></td></tr>';
