@@ -34,7 +34,7 @@
  */
 
 var TAB_SCHEMA = {
-  Project: ["id", "name", "client", "address", "description", "projectDate", "capTablePrefPercent", "capTableStartDate", "capTableEndDate", "printSettingsJson", "printSectionsJson", "printFitJson", "monthNotesJson", "timelineSettingsJson", "printSectionOrderJson"],
+  Project: ["id", "name", "client", "address", "description", "projectDate", "capTablePrefPercent", "capTableStartDate", "capTableEndDate", "printSettingsJson", "printSectionsJson", "printFitJson", "monthNotesJson", "timelineSettingsJson", "printSectionOrderJson", "tabSettingsJson"],
   Categories: ["id", "name", "sortOrder"],
   LineItems: ["id", "categoryId", "code", "description", "totalBudget", "scheduleMode", "startDate", "endDate", "sortOrder", "color"],
   Payments: ["id", "lineItemId", "date", "amount", "note"],
@@ -158,9 +158,9 @@ function ensureSheetsExist_() {
     if (!sheet) {
       sheet = ss.insertSheet(name);
     }
-    if (sheet.getLastRow() === 0) {
-      sheet.getRange(1, 1, 1, TAB_SCHEMA[name].length).setValues([TAB_SCHEMA[name]]);
-    }
+    // Always (re)write the header so columns added in later versions get labelled on
+    // existing spreadsheets too. Data is keyed by position, so this is safe.
+    sheet.getRange(1, 1, 1, TAB_SCHEMA[name].length).setValues([TAB_SCHEMA[name]]);
     (DATE_COLUMNS[name] || []).forEach(function (col) {
       sheet.getRange(1, col, Math.max(sheet.getMaxRows(), 1000)).setNumberFormat("@");
     });
@@ -320,6 +320,7 @@ function getProject() {
     monthNotes: jsonOrNull_(projectRow[12]) || {},
     timelineSettings: jsonOrNull_(projectRow[13]),
     printSectionOrder: jsonOrNull_(projectRow[14]),
+    tabSettings: jsonOrNull_(projectRow[15]) || {},
     categories: readTab_("Categories").map(function (row) {
       return { id: str_(row[0]), name: str_(row[1]), sortOrder: num_(row[2]) };
     }),
@@ -351,7 +352,8 @@ function saveProject(project) {
   writeTab_("Project", [[project.id, project.name || "", project.client || "", project.address || "", project.description || "", project.projectDate || "",
     capSettings.prefPercent || 0, capSettings.startDate || "", capSettings.endDate || "",
     JSON.stringify(project.printSettings || {}), JSON.stringify(project.printSections || {}), JSON.stringify(project.printFit || {}), JSON.stringify(project.monthNotes || {}),
-    JSON.stringify(project.timelineSettings || {}), JSON.stringify(project.printSectionOrder || [])]]);
+    JSON.stringify(project.timelineSettings || {}), JSON.stringify(project.printSectionOrder || []),
+    JSON.stringify(project.tabSettings || {})]]);
   writeTab_("Categories", project.categories.map(function (c) { return [c.id, c.name, c.sortOrder]; }));
   writeTab_("LineItems", project.lineItems.map(function (li) {
     return [li.id, li.categoryId || "", li.code || "", li.description, li.totalBudget, li.scheduleMode, li.startDate || "", li.endDate || "", li.sortOrder, li.color || ""];

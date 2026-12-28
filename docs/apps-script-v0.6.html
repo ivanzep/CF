@@ -134,6 +134,7 @@
   .tab--dragging { opacity: 0.4; }
   .tab--drop-before { box-shadow: inset 2px 0 0 var(--accent); }
   .tab--drop-after { box-shadow: inset -2px 0 0 var(--accent); }
+  .tab__rename { font: inherit; width: 150px; padding: 8px 10px; border: 1px solid var(--accent); border-radius: 4px 4px 0 0; background: var(--surface); color: var(--text-primary); }
   .tabs__reset { margin-left: auto; align-self: center; font-size: 12px; color: var(--text-muted); }
 
   .section { display: flex; flex-direction: column; gap: 20px; }
@@ -1064,6 +1065,7 @@
     if (hamburgerBtn) hamburgerBtn.classList.toggle("save-btn--dirty", isDirty);
   }
   function persist() {
+    if (project) syncLineItemBudgets(project);
     isDirty = true;
     editSeq++;
     updateSaveIndicator();
@@ -1139,6 +1141,7 @@
     if (!p.printSections) p.printSections = null;
     if (!p.printFit) p.printFit = null;
     if (!p.printSectionOrder) p.printSectionOrder = null;
+    if (!p.tabSettings || typeof p.tabSettings !== "object") p.tabSettings = {};
     if (!p.timelineSettings) p.timelineSettings = null;
     if (!p.monthNotes) p.monthNotes = {};
     return p;
@@ -3282,8 +3285,18 @@
   }
 
   // ---------- render orchestration ----------
+  // A CF line's budget is the sum of its planned payments whenever it has any (lines with
+  // no payments keep a typed-in budget; lines driven by linked budget lines are left alone).
+  function syncLineItemBudgets(proj) {
+    proj.lineItems.forEach(function (li) {
+      if (!li.payments || !li.payments.length) return;
+      if ((proj.budgetItems || []).some(function (bi) { return bi.linkedLineItemId === li.id; })) return;
+      li.totalBudget = round2(sum(li.payments.map(function (p) { return Number(p.amount) || 0; })));
+    });
+  }
   function render() {
     document.getElementById("bootMessage").style.display = "none";
+    syncLineItemBudgets(project);
     renderHeader();
     renderTabs();
     renderTabContent();
@@ -3343,34 +3356,79 @@
 
   var TAB_DEFS = [
     ["summary", "Summary"], ["cashflow", "Cashflow"], ["timeline", "Timeline"], ["line-items", "CF Line Items"],
-    ["budget", "Budget"], ["transactions", "Transactions"], ["draws", "Draws"], ["cap-table", "Cap Table"], ["cap-table-detail", "Cap Table Detail"],
+    ["budget", "Proforma Budget"], ["transactions", "Transactions"], ["draws", "Draws"], ["cap-table", "Cap Table"], ["cap-table-detail", "Cap Table Detail"],
   ];
-  // Tab order is a per-browser preference (drag a tab to move it). Saved ids that no longer
-  // exist are dropped and tabs added in a later version are appended in their default spot order.
-  var TAB_ORDER_KEY = "cf_tab_order";
+  // Tab order and custom tab names are saved with the project (project.tabSettings =
+  // { order: [ids], labels: { id: name } }). Saved ids that no longer exist are dropped and
+  // tabs added in a later version are appended in their default order.
+  var TAB_ORDER_KEY = "cf_tab_order"; // pre-project-setting per-browser order, read once as a fallback
+  function tabSettings() {
+    if (!project.tabSettings || typeof project.tabSettings !== "object") project.tabSettings = {};
+    return project.tabSettings;
+  }
+  function tabLabel(id) {
+    var labels = (project && project.tabSettings && project.tabSettings.labels) || {};
+    if (labels[id]) return labels[id];
+    var def = TAB_DEFS.filter(function (t) { return t[0] === id; })[0];
+    return def ? def[1] : id;
+  }
   function orderedTabs() {
-    var saved = [];
-    try { saved = JSON.parse(localStorage.getItem(TAB_ORDER_KEY) || "[]") || []; } catch (e) { saved = []; }
+    var saved = (project && project.tabSettings && project.tabSettings.order) || null;
+    if (!saved) { try { saved = JSON.parse(localStorage.getItem(TAB_ORDER_KEY) || "[]") || []; } catch (e) { saved = []; } }
     var byId = {};
     TAB_DEFS.forEach(function (t) { byId[t[0]] = t; });
     var out = [];
     saved.forEach(function (id) { if (byId[id] && out.indexOf(byId[id]) === -1) out.push(byId[id]); });
     TAB_DEFS.forEach(function (t) { if (out.indexOf(t) === -1) out.push(t); });
-    return out;
+    return out.map(function (t) { return [t[0], tabLabel(t[0])]; });
   }
+  var renamingTab = null;
   function renderTabs() {
     var tabsEl = document.getElementById("tabs");
-    var isCustom = !!localStorage.getItem(TAB_ORDER_KEY);
+    var ts = (project && project.tabSettings) || {};
+    var isCustom = !!(ts.order && ts.order.length) || Object.keys(ts.labels || {}).length > 0 || !!localStorage.getItem(TAB_ORDER_KEY);
     tabsEl.innerHTML = orderedTabs().map(function (t) {
-      return '<button class="tab' + (activeTab === t[0] ? " tab--active" : "") + '" data-tab="' + t[0] + '" draggable="true" title="Drag to reorder">' + t[1] + "</button>";
-    }).join("") + (isCustom ? '<button class="tabs__reset link-button" id="tabOrderReset" title="Restore the default tab order">reset order</button>' : "");
+      if (renamingTab === t[0]) {
+        return '<input class="tab tab__rename' + (activeTab === t[0] ? " tab--active" : "") + '" data-tab-rename="' + t[0] + '" value="' + esc(t[1]) + '" maxlength="40" />';
+      }
+      return '<button class="tab' + (activeTab === t[0] ? " tab--active" : "") + '" data-tab="' + t[0] + '" draggable="true" title="Drag to reorder · double-click to rename">' + esc(t[1]) + "</button>";
+    }).join("") + (isCustom ? '<button class="tabs__reset link-button" id="tabOrderReset" title="Restore the default tab order and names">reset tabs</button>' : "");
+    var renameInput = tabsEl.querySelector("[data-tab-rename]");
+    if (renameInput) {
+      var done = false;
+      var commit = function (save) {
+        if (done) return;
+        done = true;
+        var id = renameInput.getAttribute("data-tab-rename");
+        renamingTab = null;
+        if (save) {
+          var val = renameInput.value.trim();
+          var labels = Object.assign({}, tabSettings().labels || {});
+          var def = TAB_DEFS.filter(function (t) { return t[0] === id; })[0][1];
+          if (!val || val === def) delete labels[id]; else labels[id] = val;
+          tabSettings().labels = labels;
+          render();
+          persist();
+        } else {
+          renderTabs();
+        }
+      };
+      renameInput.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") commit(true);
+        else if (e.key === "Escape") commit(false);
+      });
+      renameInput.addEventListener("blur", function () { commit(true); });
+      renameInput.focus();
+      renameInput.select();
+    }
     var dragId = null;
     function clearMarks() {
       tabsEl.querySelectorAll(".tab--drop-before, .tab--drop-after").forEach(function (b) { b.classList.remove("tab--drop-before", "tab--drop-after"); });
     }
     tabsEl.querySelectorAll(".tab").forEach(function (btn) {
       var id = btn.getAttribute("data-tab");
-      btn.addEventListener("click", function () { activeTab = id; render(); });
+      btn.addEventListener("click", function () { if (activeTab === id) return; activeTab = id; render(); });
+      btn.addEventListener("dblclick", function () { renamingTab = id; renderTabs(); });
       btn.addEventListener("dragstart", function (e) {
         dragId = id;
         btn.classList.add("tab--dragging");
@@ -3394,13 +3452,20 @@
         var after = e.clientX > r.left + r.width / 2;
         var ids = orderedTabs().map(function (t) { return t[0]; }).filter(function (x) { return x !== dragId; });
         ids.splice(ids.indexOf(id) + (after ? 1 : 0), 0, dragId);
-        localStorage.setItem(TAB_ORDER_KEY, JSON.stringify(ids));
+        tabSettings().order = ids;
+        localStorage.removeItem(TAB_ORDER_KEY);
         dragId = null;
         renderTabs();
+        persist();
       });
     });
     var reset = document.getElementById("tabOrderReset");
-    if (reset) reset.addEventListener("click", function () { localStorage.removeItem(TAB_ORDER_KEY); renderTabs(); });
+    if (reset) reset.addEventListener("click", function () {
+      localStorage.removeItem(TAB_ORDER_KEY);
+      project.tabSettings = {};
+      render();
+      persist();
+    });
   }
 
   function renderTabContent() {
@@ -4772,12 +4837,14 @@
     }).join("");
     var linkedNote = isOverridden ? " — " + linked.length + " linked budget line" + (linked.length === 1 ? "" : "s") : "";
     var budgetCell = isOverridden
-      ? '<td class="col-money"><span class="money-input"><input type="number" class="editable-number" value="' + round2(effectiveBudget) + '" disabled title="Driven by ' + linked.length + ' linked budget line' + (linked.length === 1 ? "" : "s") + " — edit on the Budget tab\" /></span></td>"
-      : '<td class="col-money"><span class="money-input"><input type="number" class="editable-number" value="' + li.totalBudget + '" data-item-field="totalBudget" data-item-id="' + li.id + '" /></span></td>';
+      ? '<td class="col-money"><span class="money-input"><input type="number" class="editable-number" value="' + round2(effectiveBudget) + '" disabled title="Driven by ' + linked.length + ' linked budget line' + (linked.length === 1 ? "" : "s") + " — edit on the " + esc(tabLabel("budget")) + " tab\" /></span></td>"
+      : li.payments.length
+        ? '<td class="col-money"><span class="money-input"><input type="number" class="editable-number" value="' + round2(li.totalBudget) + '" disabled title="Sum of ' + li.payments.length + ' payment' + (li.payments.length === 1 ? "" : "s") + ' — edit the payments to change it" /></span></td>'
+        : '<td class="col-money"><span class="money-input"><input type="number" class="editable-number" value="' + li.totalBudget + '" data-item-field="totalBudget" data-item-id="' + li.id + '" /></span></td>';
     var actual = effectiveLineItemActual(li);
     var actualCell = '<td class="col-money col-actual">' + (actual ? fmtMoney(actual, true) : '<span class="col-actual__none">—</span>') + "</td>";
     var scheduleCell = isOverridden
-      ? '<td class="col-schedule"><span class="schedule-editor__hint">Set on Budget tab' + linkedNote + "</span></td>"
+      ? '<td class="col-schedule"><span class="schedule-editor__hint">Set on ' + esc(tabLabel("budget")) + ' tab' + linkedNote + "</span></td>"
       : '<td class="col-schedule"><button class="link-button" data-toggle-schedule="' + li.id + '">' + (expandedLineItemId === li.id ? "▾ " : "▸ ") + esc(summary) + "</button>" +
         (mismatch
           ? '<span class="budget-mismatch" title="The custom payments on this line add up to ' + fmtMoney(mismatch.scheduled, true) +
