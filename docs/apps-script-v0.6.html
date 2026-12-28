@@ -664,6 +664,8 @@
   .hamburger-menu__btn { font-size: 16px; padding: 4px 10px; line-height: 1; }
   .hamburger-menu__panel { position: absolute; top: calc(100% + 6px); right: 0; z-index: 60; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); padding: 8px; display: flex; flex-direction: column; gap: 2px; min-width: 130px; }
   .hamburger-menu__panel .link-button { text-align: left; padding: 6px 8px; width: 100%; }
+  .hamburger-menu__toggle { display: flex; align-items: center; gap: 8px; padding: 6px 8px; cursor: pointer; white-space: nowrap; color: var(--text-primary); }
+  .hamburger-menu__toggle input { margin: 0; accent-color: var(--accent); cursor: pointer; }
 
   .save-btn--dirty { font-weight: 700; color: var(--danger); }
 
@@ -826,6 +828,7 @@
       <div class="hamburger-menu__panel" id="hamburgerPanel" style="display:none;">
         <button class="link-button" id="loadBtn" type="button">Load</button>
         <button class="link-button" id="saveBtn" type="button">Save</button>
+        <label class="hamburger-menu__toggle" title="Save automatically a couple of seconds after each change (remembered in this browser)"><input type="checkbox" id="autoSaveToggle" /> Auto save</label>
         <button class="link-button" id="printBtn" type="button">Print Preview</button>
         <div class="export-csv" id="exportCsvWrap">
           <button class="link-button" id="exportCsvBtn" type="button">Export CSV</button>
@@ -1019,21 +1022,51 @@
   }
 
   var isDirty = false;
+  // Bumped on every change, so a save can tell whether more edits landed while it was in
+  // flight (the request carries a snapshot taken when it started) and leave those dirty.
+  var editSeq = 0;
+  var saveInFlight = false, saveQueued = false, saveQueuedManual = false;
+  // Auto save: a per-browser preference, off by default. When on, a save fires a moment
+  // after the last change rather than on every keystroke-sized edit.
+  var AUTOSAVE_KEY = "cf_autosave";
+  var AUTOSAVE_DELAY_MS = 2000;
+  var autoSaveTimer = null;
+  function isAutoSaveOn() { return localStorage.getItem(AUTOSAVE_KEY) === "1"; }
+  function cancelAutoSave() { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
+  function scheduleAutoSave() {
+    if (!isAutoSaveOn() || !isDirty || !project) return;
+    cancelAutoSave();
+    autoSaveTimer = setTimeout(function () { autoSaveTimer = null; saveNow({ auto: true }); }, AUTOSAVE_DELAY_MS);
+  }
   function updateSaveIndicator() {
     var btn = document.getElementById("saveBtn");
     if (btn) {
-      btn.textContent = isDirty ? "Save*" : "Save";
-      btn.classList.toggle("save-btn--dirty", isDirty);
+      btn.textContent = saveInFlight ? "Saving…" : isDirty ? "Save*" : "Save";
+      btn.classList.toggle("save-btn--dirty", isDirty && !saveInFlight);
     }
     var hamburgerBtn = document.getElementById("hamburgerBtn");
     if (hamburgerBtn) hamburgerBtn.classList.toggle("save-btn--dirty", isDirty);
   }
   function persist() {
     isDirty = true;
+    editSeq++;
     updateSaveIndicator();
+    scheduleAutoSave();
   }
-  function saveNow() {
-    showToast("Saving…");
+  // opts.auto: an auto save — quiet unless it fails, and a failure waits for the next edit
+  // to retry instead of looping against a backend that's down.
+  function saveNow(opts) {
+    var auto = !!(opts && opts.auto);
+    if (saveInFlight) {
+      saveQueued = true;
+      if (!auto) saveQueuedManual = true;
+      return;
+    }
+    cancelAutoSave();
+    saveInFlight = true;
+    var seqAtStart = editSeq, ok = false;
+    if (!auto) showToast("Saving…");
+    updateSaveIndicator();
     project.printSettings = printSettings;
     project.printSections = printSections;
     project.printFit = printFit;
@@ -1041,11 +1074,21 @@
     project.timelineSettings = timelineSettings;
     project.monthNotes = monthNotes;
     callApi("saveProject", { project: project }).then(function () {
-      isDirty = false;
-      updateSaveIndicator();
-      showToast("Saved");
+      ok = true;
+      if (editSeq === seqAtStart) isDirty = false;
+      if (!auto) showToast("Saved");
     }).catch(function (err) {
-      showToast("Save failed: " + err.message);
+      showToast((auto ? "Auto save failed: " : "Save failed: ") + err.message);
+    }).then(function () {
+      saveInFlight = false;
+      updateSaveIndicator();
+      if (saveQueued) {
+        var manual = saveQueuedManual;
+        saveQueued = saveQueuedManual = false;
+        if (isDirty) saveNow({ auto: !manual });
+      } else if (ok) {
+        scheduleAutoSave();
+      }
     });
   }
   // Defensive against a backend that hasn't been redeployed with the newer Code.gs yet
@@ -1085,6 +1128,7 @@
     return p;
   }
   function applyLoadedProject(p) {
+    cancelAutoSave();
     project = normalizeProject(p);
     if (project.printSettings) printSettings = Object.assign({}, printSettings, project.printSettings);
     if (project.printSections) printSections = Object.assign({}, printSections, project.printSections);
@@ -6158,6 +6202,14 @@
 
   // ---------- save / load ----------
   document.getElementById("saveBtn").addEventListener("click", function () { saveNow(); });
+  var autoSaveToggle = document.getElementById("autoSaveToggle");
+  autoSaveToggle.checked = isAutoSaveOn();
+  autoSaveToggle.addEventListener("change", function () {
+    localStorage.setItem(AUTOSAVE_KEY, autoSaveToggle.checked ? "1" : "0");
+    if (!autoSaveToggle.checked) { cancelAutoSave(); showToast("Auto save off"); return; }
+    showToast(isDirty ? "Auto save on — saving now" : "Auto save on");
+    if (isDirty && project) saveNow({ auto: true });
+  });
   document.getElementById("loadBtn").addEventListener("click", function () { loadNow(); });
   window.addEventListener("beforeunload", function (e) {
     if (!isDirty) return;
