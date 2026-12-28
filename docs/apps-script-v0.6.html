@@ -130,6 +130,11 @@
     border-bottom: 2px solid transparent; margin-bottom: -1px;
   }
   .tab--active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .tab[draggable="true"] { user-select: none; }
+  .tab--dragging { opacity: 0.4; }
+  .tab--drop-before { box-shadow: inset 2px 0 0 var(--accent); }
+  .tab--drop-after { box-shadow: inset -2px 0 0 var(--accent); }
+  .tabs__reset { margin-left: auto; align-self: center; font-size: 12px; color: var(--text-muted); }
 
   .section { display: flex; flex-direction: column; gap: 20px; }
   .section__intro { color: var(--text-secondary); max-width: 720px; line-height: 1.5; }
@@ -161,6 +166,9 @@
   .col-date { width: 140px; }
   .col-category { width: 180px; }
   .col-schedule { width: 300px; }
+  .line-items-table td.col-actual { color: var(--actual); }
+  .col-actual__none { color: var(--text-muted); }
+  .category-group__total--actual { color: var(--actual); font-weight: 500; }
   .col-actions { width: 90px; text-align: right !important; }
 
   .editable-text, .editable-number {
@@ -201,6 +209,14 @@
 
   .actuals-editor { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px dashed var(--border-strong); }
   .actuals-editor__title { font-size: 12px; font-weight: 600; color: var(--actual); }
+  .actuals-editor--compact { padding-top: 0; border-top: none; }
+  /* CF line editor: one amounts list at a time, Budget (planned payments) or Actuals. */
+  .amounts-view { display: inline-flex; width: fit-content; border: 1px solid var(--border-strong); border-radius: 6px; overflow: hidden; margin-bottom: 10px; }
+  .amounts-view__btn { background: var(--surface); border: none; padding: 6px 16px; font-size: 13px; color: var(--text-secondary); cursor: pointer; }
+  .amounts-view__btn:not(:first-child) { border-left: 1px solid var(--border-strong); }
+  .amounts-view__btn--active { background: var(--accent); color: #fff; font-weight: 600; }
+  .amounts-view__btn--actual.amounts-view__btn--active { background: var(--actual); }
+  .amounts-view__count { display: inline-block; min-width: 18px; margin-left: 4px; padding: 0 5px; border-radius: 9px; font-size: 11px; background: rgba(127,127,127,0.18); }
   .actuals-editor__hint { font-weight: 400; color: var(--text-muted); }
   .actuals-editor__txn-date { font-variant-numeric: tabular-nums; padding-left: 9px !important; }
   /* YYYY/MM/DD date field: text box + calendar button over a hidden native picker. */
@@ -3325,17 +3341,66 @@
     });
   }
 
+  var TAB_DEFS = [
+    ["summary", "Summary"], ["cashflow", "Cashflow"], ["timeline", "Timeline"], ["line-items", "CF Line Items"],
+    ["budget", "Budget"], ["transactions", "Transactions"], ["draws", "Draws"], ["cap-table", "Cap Table"], ["cap-table-detail", "Cap Table Detail"],
+  ];
+  // Tab order is a per-browser preference (drag a tab to move it). Saved ids that no longer
+  // exist are dropped and tabs added in a later version are appended in their default spot order.
+  var TAB_ORDER_KEY = "cf_tab_order";
+  function orderedTabs() {
+    var saved = [];
+    try { saved = JSON.parse(localStorage.getItem(TAB_ORDER_KEY) || "[]") || []; } catch (e) { saved = []; }
+    var byId = {};
+    TAB_DEFS.forEach(function (t) { byId[t[0]] = t; });
+    var out = [];
+    saved.forEach(function (id) { if (byId[id] && out.indexOf(byId[id]) === -1) out.push(byId[id]); });
+    TAB_DEFS.forEach(function (t) { if (out.indexOf(t) === -1) out.push(t); });
+    return out;
+  }
   function renderTabs() {
-    var tabs = [
-      ["summary", "Summary"], ["cashflow", "Cashflow"], ["timeline", "Timeline"], ["line-items", "CF Line Items"],
-      ["budget", "Budget"], ["transactions", "Transactions"], ["draws", "Draws"], ["cap-table", "Cap Table"], ["cap-table-detail", "Cap Table Detail"],
-    ];
-    document.getElementById("tabs").innerHTML = tabs.map(function (t) {
-      return '<button class="tab' + (activeTab === t[0] ? " tab--active" : "") + '" data-tab="' + t[0] + '">' + t[1] + "</button>";
-    }).join("");
-    document.querySelectorAll(".tab").forEach(function (btn) {
-      btn.addEventListener("click", function () { activeTab = btn.getAttribute("data-tab"); render(); });
+    var tabsEl = document.getElementById("tabs");
+    var isCustom = !!localStorage.getItem(TAB_ORDER_KEY);
+    tabsEl.innerHTML = orderedTabs().map(function (t) {
+      return '<button class="tab' + (activeTab === t[0] ? " tab--active" : "") + '" data-tab="' + t[0] + '" draggable="true" title="Drag to reorder">' + t[1] + "</button>";
+    }).join("") + (isCustom ? '<button class="tabs__reset link-button" id="tabOrderReset" title="Restore the default tab order">reset order</button>' : "");
+    var dragId = null;
+    function clearMarks() {
+      tabsEl.querySelectorAll(".tab--drop-before, .tab--drop-after").forEach(function (b) { b.classList.remove("tab--drop-before", "tab--drop-after"); });
+    }
+    tabsEl.querySelectorAll(".tab").forEach(function (btn) {
+      var id = btn.getAttribute("data-tab");
+      btn.addEventListener("click", function () { activeTab = id; render(); });
+      btn.addEventListener("dragstart", function (e) {
+        dragId = id;
+        btn.classList.add("tab--dragging");
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", id);
+      });
+      btn.addEventListener("dragend", function () { dragId = null; btn.classList.remove("tab--dragging"); clearMarks(); });
+      btn.addEventListener("dragover", function (e) {
+        if (!dragId || dragId === id) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        var r = btn.getBoundingClientRect();
+        var after = e.clientX > r.left + r.width / 2;
+        clearMarks();
+        btn.classList.add(after ? "tab--drop-after" : "tab--drop-before");
+      });
+      btn.addEventListener("drop", function (e) {
+        if (!dragId || dragId === id) return;
+        e.preventDefault();
+        var r = btn.getBoundingClientRect();
+        var after = e.clientX > r.left + r.width / 2;
+        var ids = orderedTabs().map(function (t) { return t[0]; }).filter(function (x) { return x !== dragId; });
+        ids.splice(ids.indexOf(id) + (after ? 1 : 0), 0, dragId);
+        localStorage.setItem(TAB_ORDER_KEY, JSON.stringify(ids));
+        dragId = null;
+        renderTabs();
+      });
     });
+    var reset = document.getElementById("tabOrderReset");
+    if (reset) reset.addEventListener("click", function () { localStorage.removeItem(TAB_ORDER_KEY); renderTabs(); });
   }
 
   function renderTabContent() {
@@ -4611,6 +4676,9 @@
 
   // ---------- Line Items ----------
   function linkedBudgetItemsFor(li) { return project.budgetItems.filter(function (bi) { return bi.linkedLineItemId === li.id; }); }
+  // Same total the Cashflow Actuals view charts for the line: its own entries + transactions,
+  // or (when budget lines are linked) theirs plus any transactions assigned to the line itself.
+  function effectiveLineItemActual(li) { return xlLineFigures(project, li).actual; }
   function effectiveLineItemBudget(li) {
     var linked = linkedBudgetItemsFor(li);
     return linked.length ? sum(linked.map(function (bi) { return bi.totalBudget; })) : li.totalBudget;
@@ -4636,12 +4704,14 @@
         headerHtml += '<span class="category-group__title" style="color:var(--text-muted);font-weight:500;">' + esc(group.name) + "</span>";
       }
       headerHtml += '<span class="category-group__total">' + fmtMoney(total) + "</span>";
+      var actualTotal = sum(group.items.map(effectiveLineItemActual));
+      if (actualTotal) headerHtml += '<span class="category-group__total category-group__total--actual" title="Actual spent">actual ' + fmtMoney(actualTotal) + "</span>";
       if (group.id) headerHtml += '<button class="link-button link-button--danger" data-cat-delete="' + group.id + '">delete category</button>';
       headerHtml += "</div>";
 
-      var tableHtml = '<table class="line-items-table"><thead><tr><th class="col-code">Code</th><th>Description</th><th class="col-category">Category</th><th class="col-money">Budget</th><th class="col-schedule">Schedule</th><th class="col-actions"></th></tr></thead><tbody>';
+      var tableHtml = '<table class="line-items-table"><thead><tr><th class="col-code">Code</th><th>Description</th><th class="col-category">Category</th><th class="col-money">Budget</th><th class="col-money col-actual">Actual</th><th class="col-schedule">Schedule</th><th class="col-actions"></th></tr></thead><tbody>';
       group.items.forEach(function (li) { tableHtml += lineItemRowHtml(li); });
-      tableHtml += '<tr class="add-row"><td colspan="6"><button class="link-button" data-add-item="' + (group.id || "") + '">+ add line item</button></td></tr></tbody></table>';
+      tableHtml += '<tr class="add-row"><td colspan="7"><button class="link-button" data-add-item="' + (group.id || "") + '">+ add line item</button></td></tr></tbody></table>';
 
       groupEl.innerHTML = headerHtml + tableHtml;
       wrap.appendChild(groupEl);
@@ -4704,6 +4774,8 @@
     var budgetCell = isOverridden
       ? '<td class="col-money"><span class="money-input"><input type="number" class="editable-number" value="' + round2(effectiveBudget) + '" disabled title="Driven by ' + linked.length + ' linked budget line' + (linked.length === 1 ? "" : "s") + " — edit on the Budget tab\" /></span></td>"
       : '<td class="col-money"><span class="money-input"><input type="number" class="editable-number" value="' + li.totalBudget + '" data-item-field="totalBudget" data-item-id="' + li.id + '" /></span></td>';
+    var actual = effectiveLineItemActual(li);
+    var actualCell = '<td class="col-money col-actual">' + (actual ? fmtMoney(actual, true) : '<span class="col-actual__none">—</span>') + "</td>";
     var scheduleCell = isOverridden
       ? '<td class="col-schedule"><span class="schedule-editor__hint">Set on Budget tab' + linkedNote + "</span></td>"
       : '<td class="col-schedule"><button class="link-button" data-toggle-schedule="' + li.id + '">' + (expandedLineItemId === li.id ? "▾ " : "▸ ") + esc(summary) + "</button>" +
@@ -4717,11 +4789,11 @@
       '<td class="col-code"><input class="editable-text" value="' + esc(li.code || "") + '" data-item-field="code" data-item-id="' + li.id + '" /></td>' +
       '<td><input class="editable-text" value="' + esc(li.description) + '" data-item-field="description" data-item-id="' + li.id + '" /></td>' +
       '<td class="col-category"><select class="category-select" data-item-field="categoryId" data-item-id="' + li.id + '">' + catOptions + "</select></td>" +
-      budgetCell + scheduleCell +
+      budgetCell + actualCell + scheduleCell +
       '<td class="col-actions"><button class="link-button link-button--danger" data-delete-item="' + li.id + '">delete</button></td>' +
       "</tr>";
     if (!isOverridden && expandedLineItemId === li.id) {
-      rows += '<tr class="schedule-row"><td colspan="6">' + scheduleEditorHtml(li) + "</td></tr>";
+      rows += '<tr class="schedule-row"><td colspan="7">' + scheduleEditorHtml(li) + "</td></tr>";
     }
     return rows;
   }
@@ -4731,14 +4803,15 @@
   // never overwrites the budget it's being compared against. `kind` + `id` are packed
   // into every data attribute ("li|<id>" / "bi|<id>") so one set of handlers in
   // wireLineItemEvents/wireBudgetEvents can serve both editors.
-  function actualsEditorHtml(kind, id, actuals, budgetTotal) {
+  function actualsEditorHtml(kind, id, actuals, budgetTotal, opts) {
+    var compact = !!(opts && opts.compact);
     var sorted = actuals.slice().sort(function (a, b) { return a.date.localeCompare(b.date); });
     var txns = transactionsAssignedTo(project, kind, id).slice().sort(function (a, b) { return a.date.localeCompare(b.date); });
     var total = sum(sorted.map(function (a) { return a.amount; })) + sum(txns.map(function (t) { return Number(t.amount) || 0; }));
     var variance = total - budgetTotal;
     var key = kind + "|" + id;
-    var html = '<div class="actuals-editor">' +
-      '<div class="actuals-editor__title">Actuals <span class="actuals-editor__hint">money actually spent — tracked separately from the budget above</span></div>' +
+    var html = '<div class="actuals-editor' + (compact ? " actuals-editor--compact" : "") + '">' +
+      (compact ? "" : '<div class="actuals-editor__title">Actuals <span class="actuals-editor__hint">money actually spent — tracked separately from the budget above</span></div>') +
       '<table class="mini-table"><thead><tr><th>Date</th><th>Amount</th><th>Note</th><th></th></tr></thead><tbody>';
     // Manual entries and assigned transactions in one date-ordered list (stable sort, so a
     // manual entry sits ahead of a transaction on the same day).
@@ -4862,10 +4935,21 @@
     });
   }
 
+  // CF line editor shows one amounts list at a time; session-only UI state.
+  var lineItemAmountsView = {}; // lineItemId -> "budget" | "actual"
   function scheduleEditorHtml(li) {
+    var view = lineItemAmountsView[li.id] || "budget";
+    var nActual = getLineItemActuals(li, project, "li").length;
+    var selector = '<div class="amounts-view">' +
+      '<button type="button" class="amounts-view__btn' + (view === "budget" ? " amounts-view__btn--active" : "") + '" data-amounts-view="' + li.id + '" data-amounts-value="budget">Budget <span class="amounts-view__count">' + li.payments.length + "</span></button>" +
+      '<button type="button" class="amounts-view__btn amounts-view__btn--actual' + (view === "actual" ? " amounts-view__btn--active" : "") + '" data-amounts-view="' + li.id + '" data-amounts-value="actual">Actuals <span class="amounts-view__count">' + nActual + "</span></button>" +
+      "</div>";
+    if (view === "actual") {
+      return '<div class="schedule-editor">' + selector + actualsEditorHtml("li", li.id, li.actuals || [], li.totalBudget, { compact: true }) + "</div>";
+    }
     var scheduleTotal = sum(li.payments.map(function (p) { return p.amount; }));
     var variance = scheduleTotal - li.totalBudget;
-    var html = '<div class="schedule-editor"><table class="mini-table"><thead><tr><th>Date</th><th>Amount</th><th>Note</th><th></th></tr></thead><tbody>';
+    var html = '<div class="schedule-editor">' + selector + '<table class="mini-table"><thead><tr><th>Date</th><th>Amount</th><th>Note</th><th></th></tr></thead><tbody>';
     li.payments.slice().sort(function (a, b) { return a.date.localeCompare(b.date); }).forEach(function (p) {
       html += '<tr><td><input type="date" class="editable-text" value="' + esc(p.date) + '" data-edit-payment-date="' + li.id + "|" + p.id + '" /></td>' +
         '<td><input type="number" class="editable-number" value="' + p.amount + '" data-edit-payment-amount="' + li.id + "|" + p.id + '" /></td>' +
@@ -4877,7 +4961,6 @@
     if (Math.abs(variance) > 0.01) {
       html += '<div class="schedule-editor__variance">Payments total ' + fmtMoney(scheduleTotal, true) + ", budget is " + fmtMoney(li.totalBudget, true) + " (" + (variance > 0 ? "+" : "") + fmtMoney(variance, true) + ")</div>";
     }
-    html += actualsEditorHtml("li", li.id, li.actuals || [], li.totalBudget);
     html += "</div>";
     return html;
   }
@@ -4885,6 +4968,12 @@
   function findLineItem(id) { return project.lineItems.filter(function (li) { return li.id === id; })[0]; }
 
   function wireLineItemEvents(root) {
+    root.querySelectorAll("[data-amounts-view]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        lineItemAmountsView[btn.getAttribute("data-amounts-view")] = btn.getAttribute("data-amounts-value");
+        render();
+      });
+    });
     root.querySelectorAll("[data-item-field]").forEach(function (input) {
       input.addEventListener("change", function () {
         var li = findLineItem(input.getAttribute("data-item-id"));
