@@ -170,6 +170,18 @@
   .line-items-table td.col-actual { color: var(--actual); }
   .col-actual__none { color: var(--text-muted); }
   .draws-table__period-col { white-space: nowrap; }
+  input[data-draw-field="name"] { min-width: 140px; }
+  input[data-draw-field="source"] { min-width: 130px; }
+  .auto-draws { border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .auto-draws--on { border-color: var(--accent); }
+  .auto-draws__toggle { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .auto-draws__form { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; }
+  .auto-draws__form label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--text-muted); }
+  .auto-draws__form input, .auto-draws__form select { width: 150px; }
+  .auto-draws__hint { font-size: 12px; color: var(--text-secondary); }
+  .draw-auto-tag { display: block; font-size: 10px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .draw-override { display: block; font-size: 10px; color: var(--accent); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+  .draw-override .link-button { font-size: 10px; text-transform: none; padding: 0; }
   .draw-period { display: flex; align-items: center; gap: 4px 6px; flex-wrap: wrap; width: 300px; }
   .draw-period input[type="date"] { width: 132px; }
   .draw-period__sep { color: var(--text-muted); }
@@ -1073,7 +1085,7 @@
     if (hamburgerBtn) hamburgerBtn.classList.toggle("save-btn--dirty", isDirty);
   }
   function persist() {
-    if (project) syncLineItemBudgets(project);
+    if (project) { syncLineItemBudgets(project); syncAutoDraws(project); }
     isDirty = true;
     editSeq++;
     updateSaveIndicator();
@@ -1146,7 +1158,12 @@
       if (d.actualAmount === undefined) d.actualAmount = null;
       if (!d.periodStart) d.periodStart = null;
       if (!d.periodEnd) d.periodEnd = null;
+      d.auto = !!d.auto;
+      d.autoKey = d.autoKey || null;
+      d.lockAmount = !!d.lockAmount;
+      d.lockDate = !!d.lockDate;
     });
+    p.drawSettings = Object.assign({}, DRAW_SETTINGS_DEFAULT, p.drawSettings || {});
     if (!p.printSettings) p.printSettings = null;
     if (!p.printSections) p.printSections = null;
     if (!p.printFit) p.printFit = null;
@@ -3318,9 +3335,105 @@
       if (bi.payments && bi.payments.length) bi.totalBudget = round2(sum(bi.payments.map(function (p) { return Number(p.amount) || 0; })));
     });
   }
+  // ---------- automatic projected draws ----------
+  // With project.drawSettings.auto on, the projected (budget) draws are derived from the
+  // Cashflow budget spread: the months from the first budgeted spend (or the chosen start)
+  // through the last are cut into periods of `intervalMonths`, and each period with spend gets
+  // one draw for `percent`% of it, dated the last day of the period. Draws are matched to
+  // periods by autoKey (the period's start month) so names, sources and actuals survive
+  // re-syncs. lockAmount / lockDate pin an override; actuals are never touched.
+  var DRAW_SETTINGS_DEFAULT = { auto: false, intervalMonths: 3, startMonth: null, percent: 100, namePrefix: "Draw", source: "" };
+  function drawSettingsOf(proj) {
+    proj.drawSettings = Object.assign({}, DRAW_SETTINGS_DEFAULT, proj.drawSettings || {});
+    return proj.drawSettings;
+  }
+  function ymAdd(ym, n) {
+    var p = ym.split("-").map(Number), k = p[0] * 12 + (p[1] - 1) + n;
+    return Math.floor(k / 12) + "-" + String((k % 12) + 1).padStart(2, "0");
+  }
+  function lastDayOfYm(ym) {
+    var p = ym.split("-").map(Number);
+    return ym + "-" + String(new Date(p[0], p[1], 0).getDate()).padStart(2, "0");
+  }
+  function autoDrawPeriods(proj, st) {
+    var monthly = buildSummary(proj).grandTotal.monthly;
+    var spendMonths = Object.keys(monthly).filter(function (m) { return Math.abs(monthly[m]) > 0.005; }).map(function (m) { return m.slice(0, 7); }).sort();
+    if (!spendMonths.length) return [];
+    var firstSpend = spendMonths[0], last = spendMonths[spendMonths.length - 1];
+    var first = st.startMonth ? st.startMonth.slice(0, 7) : firstSpend;
+    if (first > last) first = last;
+    var n = Math.max(1, Math.round(Number(st.intervalMonths) || 1));
+    var periods = [];
+    for (var cur = first; cur <= last; cur = ymAdd(cur, n)) {
+      var end = ymAdd(cur, n - 1);
+      if (end > last) end = last;
+      // Spend before a later chosen start month is folded into the first draw.
+      var from = periods.length === 0 && firstSpend < cur ? firstSpend : cur;
+      var spend = 0;
+      Object.keys(monthly).forEach(function (m) { var ym = m.slice(0, 7); if (ym >= from && ym <= end) spend += monthly[m]; });
+      periods.push({ key: cur, start: from, end: end, spend: round2(spend) });
+    }
+    return periods;
+  }
+  function autoDrawNameRe(prefix) {
+    return new RegExp("^" + String(prefix || "Draw").replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + " \\d+$");
+  }
+  function syncAutoDraws(proj) {
+    var st = drawSettingsOf(proj);
+    if (!st.auto) return;
+    var periods = autoDrawPeriods(proj, st);
+    var pct = st.percent == null || st.percent === "" ? 100 : Number(st.percent);
+    var prefix = st.namePrefix || "Draw", nameRe = autoDrawNameRe(prefix);
+    var byKey = {};
+    proj.draws.forEach(function (d) { if (d.auto && d.autoKey) byKey[d.autoKey] = d; });
+    var used = {}, idx = 0;
+    periods.forEach(function (p) {
+      var amount = round2(p.spend * pct / 100);
+      var d = byKey[p.key];
+      var keep = d && (d.lockAmount || d.actualAmount != null);
+      if (Math.abs(amount) < 0.005 && !keep) return; // nothing to fund in this period
+      if (!d) {
+        d = { id: genId("draw"), name: "", date: "", amount: 0, source: st.source || "", sortOrder: 0, actualDate: null, actualAmount: null,
+          periodStart: null, periodEnd: null, auto: true, autoKey: p.key, lockAmount: false, lockDate: false };
+        proj.draws.push(d);
+      }
+      used[p.key] = true;
+      idx++;
+      d.periodStart = p.start + "-01";
+      d.periodEnd = p.end + "-01";
+      if (!d.lockDate || !d.date) d.date = lastDayOfYm(p.end);
+      if (!d.lockAmount) d.amount = amount;
+      if (!d.name || nameRe.test(d.name)) d.name = prefix + " " + idx;
+    });
+    // Auto draws whose period is gone: drop them, unless they already carry an actual or an
+    // override — those turn into ordinary manual draws so nothing entered by hand is lost.
+    proj.draws = proj.draws.filter(function (d) { return !d.auto || used[d.autoKey] || d.actualAmount != null || d.lockAmount; });
+    proj.draws.forEach(function (d) { if (d.auto && !used[d.autoKey]) { d.auto = false; d.autoKey = null; d.lockAmount = false; d.lockDate = false; } });
+    proj.draws.sort(function (a, b) { return (a.date || "").localeCompare(b.date || ""); });
+    proj.draws.forEach(function (d, i) { d.sortOrder = i; });
+  }
+  // Turning auto on adopts existing draws: each manual draw dated inside a period becomes that
+  // period's draw (keeping its name, source and actuals). Returns the manual draws that fit
+  // no period and have no actual, which the caller removes after confirming.
+  function adoptDrawsForAuto(proj) {
+    var st = drawSettingsOf(proj);
+    var periods = autoDrawPeriods(proj, st), claimed = {};
+    proj.draws.forEach(function (d) { if (d.auto && d.autoKey) claimed[d.autoKey] = true; });
+    var leftovers = [];
+    proj.draws.forEach(function (d) {
+      if (d.auto) return;
+      var ym = (d.date || "").slice(0, 7);
+      var p = periods.filter(function (x) { return !claimed[x.key] && ym >= x.start && ym <= x.end; })[0];
+      if (p) { claimed[p.key] = true; d.auto = true; d.autoKey = p.key; d.lockAmount = false; d.lockDate = false; }
+      else if (d.actualAmount == null) leftovers.push(d);
+    });
+    return leftovers;
+  }
+
   function render() {
     document.getElementById("bootMessage").style.display = "none";
     syncLineItemBudgets(project);
+    syncAutoDraws(project);
     renderHeader();
     renderTabs();
     renderTabContent();
@@ -5829,8 +5942,35 @@
     var varianceTotal = sum(drawnActuals.map(function (d) { return d.actualAmount - d.amount; }));
     var html = '<p class="section__intro">Define the draw structure for this project — construction loan draws, equity calls, or any other funding event. Each draw has a name, a date, and an amount you can edit freely. Record the actual date/amount once a draw is actually funded, to compare against what was projected.</p>';
 
-    html += '<div class="recurring-draws"><button class="link-button" id="toggleDrawGenBtn">' + (showDrawGenerator ? "▾" : "▸") + " generate recurring draws (e.g. quarterly)</button>";
-    if (showDrawGenerator) {
+    var dst = drawSettingsOf(project);
+    var autoDraws = project.draws.filter(function (d) { return d.auto; });
+    var intervalPreset = [1, 3, 6, 12].indexOf(Number(dst.intervalMonths)) !== -1 ? String(dst.intervalMonths) : "0";
+    html += '<div class="auto-draws' + (dst.auto ? " auto-draws--on" : "") + '">' +
+      '<label class="auto-draws__toggle"><input type="checkbox" id="autoDrawsToggle"' + (dst.auto ? " checked" : "") + " /> " +
+        "<strong>Auto-generate projected draws from the budget spread</strong></label>";
+    if (dst.auto) {
+      html += '<div class="auto-draws__form">' +
+        '<label>Draw every<select id="autoDrawInterval">' +
+          '<option value="1"' + (intervalPreset === "1" ? " selected" : "") + ">Month</option>" +
+          '<option value="3"' + (intervalPreset === "3" ? " selected" : "") + ">Quarter (3 months)</option>" +
+          '<option value="6"' + (intervalPreset === "6" ? " selected" : "") + ">6 months</option>" +
+          '<option value="12"' + (intervalPreset === "12" ? " selected" : "") + ">Year</option>" +
+          '<option value="0"' + (intervalPreset === "0" ? " selected" : "") + ">Custom…</option>" +
+        "</select></label>" +
+        (intervalPreset === "0" ? '<label>Months<input type="number" min="1" id="autoDrawCustomMonths" value="' + esc(String(dst.intervalMonths)) + '" /></label>' : "") +
+        '<label>First period starts<input type="date" id="autoDrawStart" value="' + (dst.startMonth ? esc(dst.startMonth.slice(0, 7)) + "-01" : "") + '" title="Leave empty to start at the first month with budgeted spend" /></label>' +
+        '<label>% of spend drawn<input type="number" min="0" step="any" id="autoDrawPercent" value="' + esc(String(dst.percent == null ? 100 : dst.percent)) + '" /></label>' +
+        '<label>Name prefix<input type="text" id="autoDrawPrefix" value="' + esc(dst.namePrefix || "Draw") + '" /></label>' +
+        '<label>Source<input type="text" id="autoDrawSource" placeholder="e.g. Construction Loan" value="' + esc(dst.source || "") + '" /></label>' +
+        "</div>" +
+        '<div class="auto-draws__hint">' + autoDraws.length + " automatic draw" + (autoDraws.length === 1 ? "" : "s") + " totalling " +
+          fmtMoney(sum(autoDraws.map(function (d) { return d.amount; })), true) +
+          ". Count, dates and amounts follow the Cashflow budget spread and update as payments change. Type over a draw's amount or date to override it; <em>reset</em> puts it back.</div>";
+    }
+    html += "</div>";
+
+    html += '<div class="recurring-draws"' + (dst.auto ? ' style="display:none;"' : "") + '><button class="link-button" id="toggleDrawGenBtn">' + (showDrawGenerator ? "▾" : "▸") + " generate recurring draws (e.g. quarterly)</button>";
+    if (showDrawGenerator && !dst.auto) {
       html += '<div class="recurring-draws__form">' +
         '<label>Start date<input type="date" id="genStartDate" value="' + new Date().toISOString().slice(0, 10) + '" /></label>' +
         '<label>Repeat<select id="genInterval">' +
@@ -5860,6 +6000,13 @@
     function drawPeriodCellsHtml(d) {
       var r = drawPeriodRange(sortedForPeriod, d.id, drawSummary.months);
       if (!r) return "<td></td><td></td>";
+      if (d.auto) {
+        var am = drawPeriodMonths(drawSummary.months, sortedForPeriod, d.id);
+        var aspend = am.reduce(function (a, m) { return a + (drawSummary.grandTotal.monthly[m] || 0); }, 0);
+        return '<td class="draws-table__period-col"><div class="draw-period"><span class="draw-period__label">' + fmtMonth(r.start) + " – " + fmtMonth(r.end) +
+          '</span><span class="draw-period__hint" title="Set by the draw frequency above">auto</span></div></td>' +
+          '<td class="col-money">' + fmtMoney(aspend) + "</td>";
+      }
       var startVal = r.start ? r.start + "-01" : "", endVal = r.end ? r.end + "-01" : "";
       var bad = r.start && r.end && r.start > r.end;
       var months = drawPeriodMonths(drawSummary.months, sortedForPeriod, d.id);
@@ -5876,20 +6023,26 @@
     project.draws.forEach(function (d) {
       var hasActual = d.actualAmount != null;
       var variance = hasActual ? d.actualAmount - d.amount : null;
-      html += "<tr>" +
+      var pin = function (field, locked) {
+        if (!d.auto) return "";
+        return locked
+          ? '<span class="draw-override" title="Overridden — no longer follows the budget spread">override · <button class="link-button" data-draw-unlock="' + field + '" data-draw-id="' + d.id + '">reset</button></span>'
+          : '<span class="draw-auto-tag" title="Follows the budget spread">auto</span>';
+      };
+      html += '<tr' + (d.auto ? ' class="draws-table__auto-row"' : "") + ">" +
         '<td><input class="editable-text" value="' + esc(d.name) + '" data-draw-field="name" data-draw-id="' + d.id + '" /></td>' +
-        '<td class="col-date"><input type="date" value="' + esc(d.date) + '" data-draw-field="date" data-draw-id="' + d.id + '" /></td>' +
-        '<td class="col-money"><input type="number" class="editable-number" value="' + d.amount + '" data-draw-field="amount" data-draw-id="' + d.id + '" /></td>' +
+        '<td class="col-date"><input type="date" value="' + esc(d.date) + '" data-draw-field="date" data-draw-id="' + d.id + '" />' + pin("date", d.lockDate) + "</td>" +
+        '<td class="col-money"><input type="number" class="editable-number" value="' + d.amount + '" data-draw-field="amount" data-draw-id="' + d.id + '" />' + pin("amount", d.lockAmount) + "</td>" +
         '<td><input class="editable-text" value="' + esc(d.source || "") + '" placeholder="e.g. Construction Loan" data-draw-field="source" data-draw-id="' + d.id + '" /></td>' +
         drawPeriodCellsHtml(d) +
         '<td class="col-date draws-table__actual-col"><input type="date" value="' + esc(d.actualDate || "") + '" data-draw-field="actualDate" data-draw-id="' + d.id + '" /></td>' +
         '<td class="col-money draws-table__actual-col"><input type="number" class="editable-number" placeholder="—" value="' + (hasActual ? d.actualAmount : "") + '" data-draw-field="actualAmount" data-draw-id="' + d.id + '" /></td>' +
         '<td class="col-money draws-table__actual-col draws-table__variance' + (variance == null ? "" : variance > 0 ? " draws-table__variance--over" : variance < 0 ? " draws-table__variance--under" : "") + '">' +
           (variance == null ? "" : (variance > 0 ? "+" : "") + fmtMoney(variance, true)) + "</td>" +
-        '<td class="col-actions"><button class="link-button link-button--danger" data-draw-delete="' + d.id + '">delete</button></td>' +
+        '<td class="col-actions">' + (d.auto ? "" : '<button class="link-button link-button--danger" data-draw-delete="' + d.id + '">delete</button>') + "</td>" +
         "</tr>";
     });
-    html += '<tr class="add-row"><td colspan="10"><button class="link-button" id="addDrawBtn">+ add draw</button></td></tr>' +
+    html += '<tr class="add-row"><td colspan="10"><button class="link-button" id="addDrawBtn">+ add ' + (dst.auto ? "manual " : "") + "draw</button></td></tr>" +
       '<tr class="total-row"><td>Total</td><td class="col-date"></td><td class="col-money">' + fmtMoney(total) + '</td><td></td><td></td><td></td>' +
       '<td class="draws-table__actual-col"></td><td class="col-money draws-table__actual-col">' + (drawnActuals.length ? fmtMoney(actualTotal) : "") + '</td>' +
       '<td class="col-money draws-table__actual-col' + (drawnActuals.length ? (varianceTotal > 0 ? " draws-table__variance--over" : varianceTotal < 0 ? " draws-table__variance--under" : "") : "") + '">' +
@@ -5902,6 +6055,8 @@
       input.addEventListener("change", function () {
         var draw = project.draws.filter(function (d) { return d.id === input.getAttribute("data-draw-id"); })[0];
         var field = input.getAttribute("data-draw-field");
+        if (draw.auto && field === "amount") draw.lockAmount = true;
+        if (draw.auto && field === "date") draw.lockDate = !!input.value;
         if (field === "amount") draw[field] = Number(input.value) || 0;
         else if (field === "actualAmount") draw[field] = input.value === "" ? null : Number(input.value) || 0;
         else if (field === "actualDate") draw[field] = input.value || null;
@@ -5922,6 +6077,55 @@
         render();
         persist();
       });
+    });
+    wrap.querySelectorAll("[data-draw-unlock]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var draw = project.draws.filter(function (d) { return d.id === btn.getAttribute("data-draw-id"); })[0];
+        if (btn.getAttribute("data-draw-unlock") === "amount") draw.lockAmount = false; else draw.lockDate = false;
+        render();
+        persist();
+      });
+    });
+    var autoToggle = wrap.querySelector("#autoDrawsToggle");
+    autoToggle.addEventListener("change", function () {
+      var st = drawSettingsOf(project);
+      if (autoToggle.checked) {
+        st.auto = true;
+        var leftovers = adoptDrawsForAuto(project);
+        if (leftovers.length && !confirm(leftovers.length + " existing draw" + (leftovers.length === 1 ? "" : "s") + " (with no actual recorded) fall outside the automatic periods and will be removed. Continue?")) {
+          st.auto = false;
+          project.draws.forEach(function (d) { if (d.auto) { d.auto = false; d.autoKey = null; } });
+          autoToggle.checked = false;
+          return;
+        }
+        var drop = leftovers.map(function (d) { return d.id; });
+        project.draws = project.draws.filter(function (d) { return drop.indexOf(d.id) === -1; });
+      } else {
+        // Keep the draws as they are, now as ordinary editable draws.
+        st.auto = false;
+        project.draws.forEach(function (d) { d.auto = false; d.autoKey = null; d.lockAmount = false; d.lockDate = false; });
+      }
+      render();
+      persist();
+    });
+    function bindAutoSetting(sel, apply) {
+      var input = wrap.querySelector(sel);
+      if (!input) return;
+      input.addEventListener("change", function () { apply(input.value, drawSettingsOf(project)); render(); persist(); });
+    }
+    bindAutoSetting("#autoDrawInterval", function (v, st) { st.intervalMonths = v === "0" ? (Number(st.intervalMonths) || 2) : Number(v); if (v === "0" && [1, 3, 6, 12].indexOf(st.intervalMonths) !== -1) st.intervalMonths = 2; });
+    bindAutoSetting("#autoDrawCustomMonths", function (v, st) { st.intervalMonths = Math.max(1, Math.round(Number(v) || 1)); });
+    bindAutoSetting("#autoDrawStart", function (v, st) { st.startMonth = v ? v.slice(0, 7) : null; });
+    bindAutoSetting("#autoDrawPercent", function (v, st) { st.percent = v === "" ? 100 : Math.max(0, Number(v) || 0); });
+    bindAutoSetting("#autoDrawPrefix", function (v, st) {
+      var oldRe = autoDrawNameRe(st.namePrefix);
+      st.namePrefix = v.trim() || "Draw";
+      project.draws.forEach(function (d) { if (d.auto && oldRe.test(d.name)) d.name = ""; });
+    });
+    bindAutoSetting("#autoDrawSource", function (v, st) {
+      var old = st.source || "";
+      st.source = v;
+      project.draws.forEach(function (d) { if (d.auto && (d.source || "") === old) d.source = v; });
     });
     wrap.querySelectorAll("[data-draw-period-auto]").forEach(function (btn) {
       btn.addEventListener("click", function () {
@@ -5953,7 +6157,7 @@
       showDrawGenerator = !showDrawGenerator;
       render();
     });
-    if (showDrawGenerator) {
+    if (showDrawGenerator && !dst.auto) {
       var intervalSelect = wrap.querySelector("#genInterval");
       var customWrap = wrap.querySelector("#genCustomMonthsWrap");
       var splitCheckbox = wrap.querySelector("#genSplitEvenly");

@@ -34,12 +34,12 @@
  */
 
 var TAB_SCHEMA = {
-  Project: ["id", "name", "client", "address", "description", "projectDate", "capTablePrefPercent", "capTableStartDate", "capTableEndDate", "printSettingsJson", "printSectionsJson", "printFitJson", "monthNotesJson", "timelineSettingsJson", "printSectionOrderJson", "tabSettingsJson"],
+  Project: ["id", "name", "client", "address", "description", "projectDate", "capTablePrefPercent", "capTableStartDate", "capTableEndDate", "printSettingsJson", "printSectionsJson", "printFitJson", "monthNotesJson", "timelineSettingsJson", "printSectionOrderJson", "tabSettingsJson", "drawSettingsJson"],
   Categories: ["id", "name", "sortOrder"],
   LineItems: ["id", "categoryId", "code", "description", "totalBudget", "scheduleMode", "startDate", "endDate", "sortOrder", "color"],
   Payments: ["id", "lineItemId", "date", "amount", "note"],
   LineItemActuals: ["id", "lineItemId", "date", "amount", "note"],
-  Draws: ["id", "name", "date", "amount", "source", "sortOrder", "actualDate", "actualAmount", "periodStart", "periodEnd"],
+  Draws: ["id", "name", "date", "amount", "source", "sortOrder", "actualDate", "actualAmount", "periodStart", "periodEnd", "auto", "autoKey", "lockAmount", "lockDate"],
   CapTable: ["id", "name", "role", "ownershipPercent", "sortOrder"],
   Contributions: ["id", "memberId", "date", "amount", "note"],
   Distributions: ["id", "memberId", "date", "amount", "note"],
@@ -59,7 +59,7 @@ var DATE_COLUMNS = {
   LineItems: [7, 8],
   Payments: [3],
   LineItemActuals: [3],
-  Draws: [3, 7, 9, 10],
+  Draws: [3, 7, 9, 10, 12],
   Contributions: [3],
   Distributions: [3],
   CapitalReturns: [3],
@@ -208,6 +208,9 @@ function strOrNull_(v) {
 function num_(v) {
   return v === "" || v == null ? 0 : Number(v);
 }
+function bool_(v) {
+  return v === true || v === 1 || v === "1" || String(v).toUpperCase() === "TRUE";
+}
 function numOrNull_(v) {
   return v === "" || v == null ? null : Number(v);
 }
@@ -321,6 +324,7 @@ function getProject() {
     timelineSettings: jsonOrNull_(projectRow[13]),
     printSectionOrder: jsonOrNull_(projectRow[14]),
     tabSettings: jsonOrNull_(projectRow[15]) || {},
+    drawSettings: jsonOrNull_(projectRow[16]) || null,
     categories: readTab_("Categories").map(function (row) {
       return { id: str_(row[0]), name: str_(row[1]), sortOrder: num_(row[2]) };
     }),
@@ -328,7 +332,8 @@ function getProject() {
     draws: readTab_("Draws").map(function (row) {
       return { id: str_(row[0]), name: str_(row[1]), date: str_(row[2]), amount: num_(row[3]), source: strOrNull_(row[4]), sortOrder: num_(row[5]),
         actualDate: strOrNull_(row[6]), actualAmount: numOrNull_(row[7]),
-        periodStart: strOrNull_(row[8]), periodEnd: strOrNull_(row[9]) };
+        periodStart: strOrNull_(row[8]), periodEnd: strOrNull_(row[9]),
+        auto: bool_(row[10]), autoKey: strOrNull_(row[11]), lockAmount: bool_(row[12]), lockDate: bool_(row[13]) };
     }),
     capTable: capTable,
     budgetSections: readTab_("BudgetSections").map(function (row) {
@@ -354,7 +359,7 @@ function saveProject(project) {
     capSettings.prefPercent || 0, capSettings.startDate || "", capSettings.endDate || "",
     JSON.stringify(project.printSettings || {}), JSON.stringify(project.printSections || {}), JSON.stringify(project.printFit || {}), JSON.stringify(project.monthNotes || {}),
     JSON.stringify(project.timelineSettings || {}), JSON.stringify(project.printSectionOrder || []),
-    JSON.stringify(project.tabSettings || {})]]);
+    JSON.stringify(project.tabSettings || {}), JSON.stringify(project.drawSettings || {})]]);
   writeTab_("Categories", project.categories.map(function (c) { return [c.id, c.name, c.sortOrder]; }));
   writeTab_("LineItems", project.lineItems.map(function (li) {
     return [li.id, li.categoryId || "", li.code || "", li.description, li.totalBudget, li.scheduleMode, li.startDate || "", li.endDate || "", li.sortOrder, li.color || ""];
@@ -367,7 +372,8 @@ function saveProject(project) {
   }, []));
   writeTab_("Draws", project.draws.map(function (d) {
     return [d.id, d.name, d.date, d.amount, d.source || "", d.sortOrder, d.actualDate || "", d.actualAmount == null ? "" : d.actualAmount,
-      d.periodStart || "", d.periodEnd || ""];
+      d.periodStart || "", d.periodEnd || "",
+      d.auto ? "1" : "", d.autoKey || "", d.lockAmount ? "1" : "", d.lockDate ? "1" : ""];
   }));
   writeTab_("CapTable", project.capTable.map(function (m) { return [m.id, m.name, m.role, m.ownershipPercent == null ? "" : m.ownershipPercent, m.sortOrder]; }));
   writeTab_("Contributions", project.capTable.reduce(function (acc, m) {
